@@ -1264,10 +1264,13 @@ float4 main(VOut i) : SV_Target {
     float sea = mirror[11].w;
     float crest = 0;
     float churn = 0;
+    // water inland (a river, a canal, a pond: the title has it less rough than a sea)
+    float inland = saturate((1 - sea) * 4);
     if (sea > 0) {
         for (int j = 0; j < 22; j++) {
             float len = 6.2831853 / kSea[j].z;
-            float a = kSea[j].w * sea * saturate(len / (foot * 3) - 0.5);
+            // (no swell inland: the waves longer than a river is wide are left out)
+            float a = kSea[j].w * sea * saturate(len / (foot * 3) - 0.5) * (1 - 0.92 * inland * saturate((len - 60) / 180));
             float arg = dot(place, kSea[j].xy) * kSea[j].z + kSeaTurn[j].x - mirror[1].w * kSeaTurn[j].y * 0.09817477;
             slope += kSea[j].xy * (cos(arg) * a);
             crest += sin(arg) * a;
@@ -1361,7 +1364,8 @@ float4 main(VOut i) : SV_Target {
     // no shore is near: the waves' crests alone make no foam)
     float foam = churn;
     if (mirror[3].z > 0.5) {
-        float shore = MirrorShore(P, N) * saturate(2 - foot * 6 / kFoam);
+        // (a bank has no surf: little of it inland)
+        float shore = MirrorShore(P, N) * saturate(2 - foot * 6 / kFoam) * (1 - 0.8 * inland);
         foam = max(foam, saturate(shore * 1.3 - 0.45 + crest * 2.5) * saturate(shore * 6));
     }
     c = lerp(c, saturate(mirror[12].rgb * 1.5 + 0.1), foam * 0.9);
