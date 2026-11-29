@@ -76,6 +76,7 @@ struct Water {
     float sky[3];    // the sky's colour
     float glint;     // how bright the sun glints in it, 0 for none
     float sun[3];    // the way to the sun in the world, a unit vector
+    float rain;      // how hard it rains on it, 0 for none to 1: rings where the drops land
     // What fell in it of late. The water is pushed down there, waves run out, it is churned white and the spray
     // speckles it as it falls back: how wide and for how long by the kind. x, y and z in the world (drawn on a water
     // within 40 units of that height); w 0 for none, else the seconds since it fell (under 16) + 16 times its kind:

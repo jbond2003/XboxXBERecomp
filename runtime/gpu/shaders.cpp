@@ -1109,7 +1109,7 @@ namespace {
 //   [3] z: 1 when the last frame's picture can be read
 //   [11] the water's own colour, w 0 for the mirror laid over the title's surface, or how rough a water drawn whole is
 //   [12] the sky's colour where the picture has nothing to mirror, w how bright the sun glints
-//   [13] the way to the sun in view space
+//   [13] the way to the sun in view space, w how hard it rains (0 for none)
 //   [7] w: with it the dot with (position, 1) is the height in the world
 //   [14] to [25] what fell in the water of late (d3d::Water::splash): its place in the world, w 0 for none or the
 //   seconds since + 16 times its kind (kFell)
@@ -1264,6 +1264,7 @@ float4 main(VOut i) : SV_Target {
     float sea = mirror[11].w;
     float crest = 0;
     float churn = 0;
+    float pocked = 0;
     // water inland (a river, a canal, a pond: the title has it less rough than a sea)
     float inland = saturate((1 - sea) * 4);
     if (sea > 0) {
@@ -1328,6 +1329,31 @@ float4 main(VOut i) : SV_Target {
                 churn = max(churn, white);
             }
         }
+        // Rain: a ring spreads from where each drop lands, with a speck of white as it does, two lots of them of
+        // different sizes and times (both times divide the clock's 64 s). Where the rings are finer than the
+        // pixels the water is only dulled: it mirrors less.
+        float rain = mirror[13].w;
+        [branch] if (rain > 0) {
+            for (int d = 0; d < 2; d++) {
+                float cell = d == 0 ? 17.0 : 26.0;
+                float every = d == 0 ? 0.64 : 0.8;
+                float2 g = place / cell + float2(d * 0.37, d * 0.71);
+                float2 box = floor(g);
+                float h = frac(sin(dot(box, float2(127.1, 311.7))) * 43758.5453);
+                float turn = mirror[1].w / every + h * 7.31;
+                float t = frac(turn);
+                // (a new place in its square each time)
+                float h2 = frac(sin(dot(box, float2(269.5, 183.3)) + floor(turn) * 17.17) * 43758.5453);
+                float2 off = frac(g) - 0.5 - (float2(h2, frac(h2 * 91.7)) - 0.5) * 0.4;
+                float r = length(off);
+                float ring = (r - 0.03 - t * 0.27) * 16;
+                float sharp = saturate(cell * 0.06 / foot - 0.5);
+                float live = (1 - t) * (1 - t) * sharp * rain;
+                slope += off / max(r, 0.001) * (ring * exp(-ring * ring) * live * 1.3);
+                churn = max(churn, saturate(1 - r / 0.05) * saturate(1 - t / 0.18) * 0.8 * sharp * rain);
+                pocked += (1 - sharp) * rain * 0.15;
+            }
+        }
     } else {
         for (int k = 0; k < 6; k++) {
             float len = 6.2831853 / kWave[k].z;
@@ -1355,7 +1381,7 @@ float4 main(VOut i) : SV_Target {
     float3 scatter = tone * float3(0.75, 0.95, 0.90);
     float light = saturate(crest * 2.2 + 0.15) * saturate(1 - facing * 1.5);
     float3 body = deep + (scatter - deep) * (light * 0.5);
-    float3 seen = lerp(mirror[12].rgb, found.rgb, found.w);
+    float3 seen = lerp(mirror[12].rgb, found.rgb, found.w * (1 - pocked));
     float3 c = body * (1 - fresnel) + seen * min(fresnel, 0.85);
     // the sun's glint, where the mirrored line goes to it
     c += float3(1.0, 0.97, 0.9) * (pow(saturate(dot(R, mirror[13].xyz)), 260) * mirror[12].w);

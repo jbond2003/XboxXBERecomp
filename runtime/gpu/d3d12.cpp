@@ -3794,7 +3794,7 @@ bool D3D12Backend::MirrorReady(const State& s) {
     // the water drawn whole: its colour and how rough, the sky and the glint, the way to the sun in view space
     for (int c = 0; c < 4; c++) m[11][c] = p[20 + c], m[12][c] = p[24 + c];
     for (int c = 0; c < 3; c++) m[13][c] = p[28] * a[c] + p[29] * a[3 + c] + p[30] * a[6 + c];
-    m[13][3] = 0;
+    m[13][3] = p[31];  // how hard it rains
     std::memcpy(m[14], p + 32, sizeof(float) * 4 * 12);  // what fell in it
     mirror_ok_ = true;
     return true;
