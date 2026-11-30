@@ -49,6 +49,11 @@ namespace {
 constexpr UINT kSwapBuffers = 3;
 // HDR10 output (app::Settings::hdr): the frame before PQ
 constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_UNORM;
+// the shadow picture's depth (d3d::SunShadows)
+constexpr DXGI_FORMAT kSunDepthTypeless = DXGI_FORMAT_R16_TYPELESS;
+constexpr DXGI_FORMAT kSunDepthFormat = DXGI_FORMAT_D16_UNORM;
+constexpr DXGI_FORMAT kSunDepthRead = DXGI_FORMAT_R16_UNORM;
+constexpr uint32_t kSunSize = 4096;  // the most texels across it
 constexpr int kLateCopies = 3;           // copies in flight per surface locked without a wait
 constexpr uint64_t kStaleFrames = 8;     // frames a target may go unused and still be read back
 constexpr UINT kRingBytes = 64u << 20;   // vertices and indices between wraps
@@ -168,7 +173,13 @@ struct Target : TargetBase {
     uint32_t samples = 1;
     bool stale = false;
     bool boosted = false;  // made larger than the render scale makes it (g_boost)
+    bool sun = false;      // the depth kept beside the shadow picture (d3d::SunShadows)
 };
+
+// the title's shadow picture: a colour target of the size it names for g_boost, made larger or not
+bool ShadowPicture(const Target& t) {
+    return !t.depth && !t.sun && t.gw && t.gw == t.gh && t.gw == g_boost_size.load(std::memory_order_relaxed);
+}
 
 // what a write to the target draws into, marked written
 ID3D11RenderTargetView* Rtv(Target& t) {
@@ -383,6 +394,10 @@ private:
         uint32_t stencil;
     };
     void Occlusion(const State& s, const float p[4 * kOcclusionRects]);
+    Target* SunDepth(Target& rt, bool clear = false);
+    bool MakeSunDepth(Target& t, const Target& rt);
+    void SunBegin();
+    void DropSunDepth();
     uint32_t Samples(uint32_t want);
     void Flatten(Target& t);
     void DepthOfFieldStep(const State& s, uint32_t flags);
@@ -513,6 +528,23 @@ private:
     PassTexture smaa_[kSmaaTargets];
     PassTexture smaa_lut_[2];
     PassTexture ao_[kAoTargets];
+    // The shadow picture's depth (d3d::SunShadows), as the Direct3D 12 renderer keeps it. sun_w_: the one the world
+    // reads. sun_k_: the kept part of what does not move, one copied under what moves (sun_k_[sun_kept_i_]) and one
+    // being made by the frames that draw that part, which takes its place when a frame asks for it by its number.
+    Target sun_w_, sun_k_[2];
+    int sun_kept_i_ = 0;
+    int sun_k_id_[2] = {-1, -1};  // the part each holds (d3d::SunPicture::id), -1 none
+    bool sun_kept_ = false;       // a frame was made from the kept part, logged once
+    float sun_[4 * 5] = {};       // DrawConstants::sun
+    int sun_keep_ = kSunWhole, sun_id_ = 0;  // d3d::SunPicture's, this frame
+    bool sun_on_ = false;         // sent this frame
+    bool sun_begun_ = false;      // this frame's picture was started: cleared, or brought from the kept part
+    bool sun_drawn_ = false;      // a picture was cleared or drawn with its depth this frame
+    bool sun_works_ = false;      // one was, in some frame
+    bool sun_failed_ = false;     // no depth target, or its shaders did not compile: the picture's alpha as before
+    bool sun_shade_failed_ = false;  // the ambient occlusion's pass that reads it did not compile: the plain one
+    float sun_view_[4 * kSunViewRects] = {};  // d3d::SunOcclusion's
+    bool sun_view_on_ = false;
     // HDR10 output (app::Settings::hdr), as Direct3D 12's: the display the window is on and what it tells, what the
     // swap chain was asked for and gives
     ComPtr<IDXGIFactory4> hdr_factory_;  // asks the displays: made anew when they change
@@ -611,7 +643,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);
     boost_set_ = g_boost.load(std::memory_order_relaxed);
-    // the shadow picture's depth (d3d::SunShadows) is Direct3D 12's so far: the title keeps to the picture's alpha
+    // (said again at each Present, once a picture was drawn with its depth)
     g_sun_depth_ok.store(false, std::memory_order_relaxed);
     texturedumper::Update();
     LOGI("d3d11: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
@@ -1016,6 +1048,92 @@ bool D3D11Backend::CreateTargetResource(Target& t) {
     return true;
 }
 
+// The shadow picture's depth (d3d::SunShadows): where a draw into the picture's colour target rt goes while the title
+// asks for it, with no colour. Depth targets of the renderer's own, no larger than kSunSize across (the colour
+// picture is made up to twice that, to be read sharp; a depth compared over a box of texels need not be). The
+// frame's first use starts its picture (SunBegin), and a clear of the picture starts it again. Null while the title
+// does not ask for it this frame, or it could not be made.
+Target* D3D11Backend::SunDepth(Target& rt, bool clear) {
+    if (!sun_on_ || sun_failed_ || !ShadowPicture(rt) || rt.samples > 1) return nullptr;
+    if (!MakeSunDepth(sun_w_, rt) || (sun_keep_ == kSunStill && !MakeSunDepth(sun_k_[1 - sun_kept_i_], rt))) {
+        sun_failed_ = true;
+        LOGE("d3d11: no depth for the shadow picture: its shadows are its silhouettes");
+        return nullptr;
+    }
+    if (clear || !sun_begun_) SunBegin();
+    return sun_keep_ == kSunStill ? &sun_k_[1 - sun_kept_i_] : &sun_w_;
+}
+
+// t as the picture rt's depth, made if it is not or the picture has another size; false if it could not be
+bool D3D11Backend::MakeSunDepth(Target& t, const Target& rt) {
+    uint32_t w = std::min(rt.w, kSunSize), h = std::min(rt.h, kSunSize);
+    if (t.res && t.w == w && t.h == h) return true;
+    if (t.res) DropSunDepth();  // all of them: a kept part of another size is no use
+    t = Target{};
+    t.depth = true;
+    t.sun = true;
+    t.gw = rt.gw, t.gh = rt.gh, t.w = w, t.h = h, t.data = rt.data;
+    D3D11_TEXTURE2D_DESC td = Texture2DDesc(kSunDepthTypeless, t.w, t.h);
+    td.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
+    D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+    dv.Format = kSunDepthFormat;
+    dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = kSunDepthRead;
+    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sv.Texture2D.MipLevels = 1;
+    if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.res)) ||
+        FAILED(dev_->CreateDepthStencilView(t.res.Get(), &dv, &t.dsv)) ||
+        FAILED(dev_->CreateShaderResourceView(t.res.Get(), &sv, &t.srv))) {
+        t = Target{};
+        return false;
+    }
+    ctx_->ClearDepthStencilView(t.dsv.Get(), D3D11_CLEAR_DEPTH, kDepthFar, 0);
+    if (&t == &sun_w_) LOGR("d3d11: the shadow picture keeps its depth, %ux%u", t.w, t.h);
+    return true;
+}
+
+// This frame's shadow picture started, by what the title said its draws will be (d3d::SunPicture::keep): all of it or
+// only what moves, into the picture the world reads, cleared for all of it and for what moves a copy of the kept part;
+// or what does not move, or a share of it, into the part being made, cleared when its number is new, the picture the
+// world reads left as the last frame had it. The part being made becomes the kept one when a frame asks for it.
+void D3D11Backend::SunBegin() {
+    sun_begun_ = true;
+    sun_drawn_ = true;
+    auto clear = [&](Target& t) { ctx_->ClearDepthStencilView(t.dsv.Get(), D3D11_CLEAR_DEPTH, kDepthFar, 0); };
+    if (sun_keep_ == kSunStill) {
+        int made = 1 - sun_kept_i_;
+        if (sun_k_id_[made] != sun_id_) {
+            clear(sun_k_[made]);
+            sun_k_id_[made] = sun_id_;
+        }
+        return;
+    }
+    if (sun_keep_ == kSunMoving) {
+        if (sun_k_id_[sun_kept_i_] != sun_id_ && sun_k_id_[1 - sun_kept_i_] == sun_id_) sun_kept_i_ = 1 - sun_kept_i_;
+        Target& kept = sun_k_[sun_kept_i_];
+        if (kept.res && sun_k_id_[sun_kept_i_] == sun_id_) {
+            ctx_->CopyResource(sun_w_.res.Get(), kept.res.Get());
+            if (!sun_kept_) sun_kept_ = true, LOGR("d3d11: the shadow picture's still part is kept between frames");
+            return;
+        }
+        g_sun_static_lost.fetch_add(1, std::memory_order_relaxed);  // the title draws that part again
+    }
+    clear(sun_w_);
+}
+
+void D3D11Backend::DropSunDepth() {
+    for (Target* t : {&sun_w_, &sun_k_[0], &sun_k_[1]}) {
+        if (!t->res) continue;
+        if (bound_ds_ == t) {
+            ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+            bound_rt_ = bound_ds_ = nullptr;
+        }
+        *t = Target{};
+    }
+    sun_k_id_[0] = sun_k_id_[1] = -1;
+}
+
 // the most samples up to want that the scene's formats take
 uint32_t D3D11Backend::Samples(uint32_t want) {
     uint32_t n = std::clamp(want, 1u, 8u);
@@ -1200,6 +1318,11 @@ bool D3D11Backend::BindTargets(const State& s) {
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples)) ds = nullptr;
+    if (rt && !ds) {
+        // the shadow picture while its depth is kept: into that alone, no colour
+        ds = SunDepth(*rt);
+        if (ds) rt = nullptr;
+    }
     if (!rt && !ds) return false;
     if (rt) {
         if (LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
@@ -1272,6 +1395,21 @@ ID3D11ShaderResourceView* D3D11Backend::BindTargetTexture(const State& s, int st
     TexInfo& info = stages.info[stage];
     if (&t == draw_ds_) return nullptr;
     bool feedback = &t == draw_rt_;
+    bool sun = sun_on_ && !sun_failed_ && sun_w_.res && !feedback && ShadowPicture(t);
+    // Into the shadow picture's depth nothing reads the picture: the level's meshes are drawn into it with it still on
+    // their stages, as the world reads it.
+    if (sun && draw_ds_ && draw_ds_->sun) return nullptr;
+    // the shadow picture read by its depth (d3d::SunShadows). Read before anything cleared or drew it this frame (a
+    // frame with nothing to put in it), it is started here: what moved in the last frame is not left in it.
+    if (sun) {
+        if (!sun_begun_ && sun_keep_ != kSunStill) SunBegin();
+        stages.rt[stage] = true;
+        info.kind = kTex2D;
+        info.flags |= kTexTarget | kTexSun;
+        bool light = stage > 0 && stages.srv[stage - 1] && stages.info[stage - 1].kind == kTex2D && !stages.rt[stage - 1];
+        if (light) info.flags |= kTexSunLight;
+        return sun_w_.srv.Get();
+    }
     stages.rt[stage] = true;
     stages.smooth[stage] = t.boosted;
     info.flags |= kTexTarget;
@@ -1531,6 +1669,21 @@ void D3D11Backend::BuildPipelineKey(const State& s, const Assembled& a, uint64_t
     k.rtfmt = bound_rt_ ? bound_rt_->fmt : 0;
     KeyBlend(s, k);
     if (k.has_ds) KeyDepthStencil(s, a, bound_ds_, k);
+    if (bound_ds_ && bound_ds_->sun) {
+        // into the shadow picture: the nearest to its camera kept whatever the title's depth state, pushed a little
+        // further along the light where a surface slants to it, so it does not shadow itself where it is read
+        constexpr uint32_t kLessEqual = 0x203;  // GL_LEQUAL, as the title's states hold it
+        constexpr int32_t kSunBias = -8;        // 16 bit steps
+        constexpr float kSunSlope = -1.5f;
+        k.sun = 1;
+        k.zen = 1;
+        k.zwrite = 1;
+        k.blend = k.src = k.dst = k.op = k.wmask = 0;  // no colour: one set of states whatever the title blends by
+        k.zfunc = kLessEqual;
+        k.sten = 0;
+        k.zbias = kSunBias;
+        k.zslope = kSunSlope;
+    }
     KeyRasterizer(s, a, k);
 }
 
@@ -1546,7 +1699,8 @@ const Program* D3D11Backend::EnsureProgram(const PsoKey& k, ID3DBlob* vs, ID3DBl
     ComPtr<ID3D11VertexShader>& v = vs_[k.vs];
     if (!v) dev_->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &v);
     ComPtr<ID3D11PixelShader>& f = ps_[k.ps];
-    if (!f) dev_->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &f);
+    // (none for a draw of depth alone, into the shadow picture's)
+    if (!f && ps) dev_->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &f);
     // a point is drawn as its whole console pixel, or a sprite as its square, by a geometry shader
     if (points) {
         ComPtr<ID3D11GeometryShader>& gs = point_gs_[k.sprite];
@@ -1635,6 +1789,7 @@ void D3D11Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     bool reads_target = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
     float rt_shift = reads_target ? RenderTargetShift(s, sh, TargetScale()) : 0.0f;
     FillTextureConstants(s, stages, rt_shift, c);
+    std::memcpy(c.sun, sun_, sizeof(c.sun));
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
@@ -1795,6 +1950,13 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     g_perf.verts += a.vertex_count;
     g_perf.raw += a.vertices.empty();
     if (!BindTargets(s)) return;
+    // Into the shadow picture's depth. What is blended in with no alpha test is see-through all over (glass, water, a
+    // mark laid on the ground): it casts nothing a depth test would make solid, and is not drawn.
+    bool into_sun = bound_ds_ && bound_ds_->sun;
+    if (into_sun && SimpleState(s, kMBlendEnable) && !SimpleState(s, kMAlphaTestEnable)) return;
+    // And there a pixel shader is run only where it can leave a pixel out (a fence's or a tree's cut-out). The rest is
+    // depth alone, from the vertex shader: no pixel shader, and none of the work on the stages' textures.
+    bool depth_only = into_sun && !bound_rt_ && !Discards(s);
 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
@@ -1803,13 +1965,20 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     EnsureVertexShader(s, a, sh);
 
     // stage textures, then the pixel shader made for them
-    DrawTextures stages;
-    if (!BindStageTexturesAndTargets(s, stages)) return;
-    PixelKey pk = MakePixelKey(s, stages.info);
-    pk.quad = sh.quad;
-    sh.pkey = Hash(&pk, sizeof(pk));
-    EnsurePixelShader(pk, sh);
-    if (!sh.vs_code || !sh.ps_code) return;
+    DrawTextures stages{};
+    PixelKey pk;
+    if (!depth_only) {
+        if (!BindStageTexturesAndTargets(s, stages)) return;
+        pk = MakePixelKey(s, stages.info);
+        pk.quad = sh.quad;
+        sh.pkey = Hash(&pk, sizeof(pk));
+        EnsurePixelShader(pk, sh);
+        if (!sh.ps_code && !sun_failed_ && std::any_of(std::begin(pk.tex), std::end(pk.tex), [](const TexInfo& t) { return t.flags & kTexSun; })) {
+            sun_failed_ = true;  // from the next draw the picture's alpha, as before
+            LOGE("d3d11: the shadow picture's depth test did not compile: its shadows are its silhouettes");
+        }
+    }
+    if (!sh.vs_code || (!sh.ps_code && !depth_only)) return;
 
     // shaders and states
     PsoKey k;
@@ -1825,16 +1994,16 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     // constants, texture views and samplers, viewport and scissor
     GuestExtent size;
-    SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
+    SurfaceSize(bound_rt_ || into_sun ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
     UploadConstants(s, sh, k, stages, size, c);
     if (cap_.file) {
         WriteDrawLine(cap_, s, {prim, count, bound_ds_ ? s.zs.data : 0}, k, c);
         CaptureTextures(s, stages);
         EndDrawLine(cap_, s, a, count, c);
-        CaptureShaders(cap_, s, a, sh, pk);
+        if (!depth_only) CaptureShaders(cap_, s, a, sh, pk);
     }
-    SetTextureViewsAndSamplers(s, a, stages);
+    if (!depth_only) SetTextureViewsAndSamplers(s, a, stages);
     SetViewportScissor(s, size.w);
 
     // geometry, counted while the title runs a visibility test
@@ -2001,7 +2170,26 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
                 flags, color, z);
     }
     // not D3DCLEAR values (backend.h): what a title asks of its picture beside the console's own
-    if (flags & (kClearSun | kClearSunView | kClearMirror)) return;
+    if (flags & kClearSun) {
+        if (count == kSunRects && rects) {
+            float p[4 * kSunRects];
+            std::memcpy(p, rects, sizeof(p));
+            std::memcpy(sun_, p, sizeof(sun_));
+            sun_keep_ = int(p[20]);
+            sun_id_ = int(p[21]);
+            sun_on_ = true;
+            sun_begun_ = false;
+        }
+        return;
+    }
+    if (flags & kClearSunView) {
+        if (count == kSunViewRects && rects) {
+            std::memcpy(sun_view_, rects, sizeof(sun_view_));
+            sun_view_on_ = true;
+        }
+        return;
+    }
+    if (flags & kClearMirror) return;
     if (flags & kClearOcclusion) {
         if (count == kOcclusionRects && rects) {
             float p[4 * kOcclusionRects];
@@ -2015,14 +2203,16 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
     std::vector<RECT> rs;
     ClearArgs c{.count = count, .rects = rects, .flags = flags, .color = color, .z = z, .stencil = stencil};
+    // the shadow picture while its depth is kept: that is started in the colour's place (SunBegin), which is not drawn
+    if (rt && SunDepth(*rt, true)) rt = nullptr;
     for (Target* t : {rt, ds}) {
         if (t) ClearTarget(*t, s, c, rs);
     }
 }
 
 // multiplies occlusion from the scene's depth into its colour, p as d3d::Occlusion sends it. The frame's own scene
-// only: views drawn to smaller targets are left. The shade is the same in sun and shade here (d3d::SunOcclusion's
-// part needs the shadow picture)
+// only: views drawn to smaller targets are left. Where the title gave the view's place in the shadow picture
+// (d3d::SunOcclusion) and its depth was drawn this frame, the shade is lighter in the sun.
 void D3D11Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects]) {
     Target* rt = FindTarget(s.rt, false);
     Target* ds = FindTarget(s.zs, true);
@@ -2057,6 +2247,14 @@ void D3D11Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
     float c[kAoConstants] = {p[0], p[1], p[2], p[3], p[4] * zr, past, 0, 0,
                              float(rect.left), float(rect.top), w, h, p[7], kAoMaxSpan * h, 0, 0,
                              p[8], p[9], p[10], p[11] > 0 ? p[11] : 1.0f, p[12], p[13], p[14], 0};
+    Target* sun = sun_view_on_ && sun_on_ && sun_begun_ && !sun_failed_ && !sun_shade_failed_ ? &sun_w_ : nullptr;
+    sun_view_on_ = false;  // for this view only (the gun's scene is shaded after it)
+    if (sun) {
+        std::memcpy(c + 24, sun_view_, 12 * sizeof(float));
+        c[36] = std::clamp(sun_view_[12], 0.0f, 1.0f);
+        c[37] = sun_view_[13];
+        c[39] = 1;
+    }
     Flatten(*ds);
     PassDraw raw{kAoHlsl, "vs", p[6] ? "gtao" : "occlusion", ao_[0].rtv.Get(), rt->w, rt->h, {ds->srv.Get()},
                  c, kAoConstants};
@@ -2073,6 +2271,20 @@ void D3D11Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
     down.shade = true;
     c[kAoStepX] = 0;
     c[kAoStepY] = 1;
+    if (sun) {
+        // the same pass with the scene's depth at t0 and the picture's at t2
+        PassDraw lit = down;
+        lit.hlsl = AoHlsl(true).c_str();
+        lit.ps_entry = "occlusion_apply_sun";
+        lit.src[0] = ds->srv.Get();
+        lit.src[2] = sun->srv.Get();
+        if (DrawPass(lit)) {
+            rt->drawn = true;
+            return;
+        }
+        sun_shade_failed_ = true;  // the plain pass from here on
+        LOGE("d3d11: ambient occlusion cannot read the shadow picture's depth: it shades the same in sun and shade");
+    }
     if (DrawPass(down)) rt->drawn = true;
 }
 
@@ -2634,6 +2846,14 @@ void D3D11Backend::Present(const Surface& front) {
     if (hold_.drew) hdr_scene_live_ = hdr_scene_kept_ == presents_;
     hdr_scene_late_ = dof_stage_ == 2;
     hold_.drew = false;
+    // the title asks for the picture's depth each frame. It works once a picture was cleared or drawn with its depth,
+    // and from then on (a frame without a picture, a pause, does not take it back) unless something failed
+    if (sun_on_ && sun_drawn_ && !sun_failed_ && !sun_works_) {
+        sun_works_ = true;
+        LOGR("d3d11: shadows from the picture's depth");
+    }
+    g_sun_depth_ok.store(sun_works_ && !sun_failed_, std::memory_order_relaxed);
+    sun_on_ = sun_drawn_ = sun_view_on_ = sun_begun_ = false;
     dof_draws_ = 0;
     dof_stage_ = 0;
     if (ramp_dirty_) UploadGammaRamp();
@@ -2673,6 +2893,7 @@ void D3D11Backend::ApplySettings() {
     if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_set_ && boost == boost_set_) return;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     targets_.clear();
+    DropSunDepth();
     scale_ = want;
     boost_set_ = boost;
     if (msaa != msaa_set_) {
