@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -490,6 +491,43 @@ struct ShrinkOptions {
 };
 
 // what a pipeline is made of past its shaders, the parts draws and passes differ in; gs: points drawn as quads
+// A full screen pass's pipeline as the list of them keeps it for the next session (VulkanBackend::WarmStart): its
+// shaders by Compile's hash, and what of its PassKey the pipeline is made from.
+struct PassRecord {
+    uint64_t vs;
+    uint64_t ps;
+    uint32_t format;
+    uint32_t over;
+    uint32_t mask;
+    uint32_t shade;
+    uint32_t samples;
+    uint32_t pad;
+};
+constexpr uint32_t kPipelineListMagic = 0x31565350;  // "PSV1": the draws' pipelines, a sealed PsoKey each
+constexpr uint32_t kPassListMagic = 0x31564150;      // "PAV1": the passes' pipelines, a sealed PassRecord each
+
+// A list's record with a sum of its bytes. Vulkan does not look over what it is given before it trusts it, so a record
+// the disk has spoiled must not reach it: one whose sum does not hold is left out.
+template <typename T>
+struct Sealed {
+    T r;
+    uint64_t seal;
+};
+template <typename T>
+uint64_t Seal(const T& r) {
+    constexpr uint64_t kSealSeed = 0x5EA1ED5EA1ED5EA1ull;
+    return Hash(&r, sizeof(r), kSealSeed);
+}
+
+// SPIR-V as a file of the cache may be trusted to hold it: whole words behind the magic number
+bool SpirvWhole(ID3DBlob* code) {
+    constexpr uint32_t kSpirvMagic = 0x07230203;
+    uint32_t first = 0;
+    if (!code || code->GetBufferSize() < 20 || code->GetBufferSize() % 4) return false;
+    std::memcpy(&first, code->GetBufferPointer(), sizeof(first));
+    return first == kSpirvMagic;
+}
+
 struct PipelineParts {
     VkShaderModule vs;
     VkShaderModule gs;
@@ -678,6 +716,11 @@ private:
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
     VkPipeline EnsurePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
     VkPipeline CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
+    VkPipeline MakePipeline(const PsoKey& k, VkShaderModule vm, VkShaderModule pm, VkShaderModule gm);
+    VkPipeline MakePassPipeline(const PassRecord& r, VkShaderModule vm, VkShaderModule pm);
+    void WarmStart();
+    void WarmRun();
+    void WarmTake(bool end = false);
     VkShaderModule EnsurePointShader(bool sprite);
     bool UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
                          GuestExtent size, DrawConstants& c, Bindings& b);
@@ -917,6 +960,49 @@ private:
     VkShaderModule point_gs_[2] = {};  // PointHlsl, SpriteHlsl
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
     std::unordered_map<uint64_t, VkPipeline> pass_pipelines_;  // null when a pass's shaders failed
+    // Pipelines of earlier sessions. Compiled shaders are kept on disk (shader_cache), and a pipeline is made the
+    // first time a draw or a pass needs it, a hitch in the middle of play. So what each one made is made of is kept
+    // in a list beside the shaders (pso_list_ the draws', pass_list_ the passes'; the hashes of what they hold in
+    // pso_listed_ and pass_listed_), and the next session makes the lists' pipelines again on threads of its own
+    // from its start (WarmStart), while the title shows its first screens. warm_keys_ and warm_passes_ are fixed
+    // while the threads run. What they make reaches pipelines_ and warm_pass_, and the shaders they read blobs_, at
+    // Present (WarmTake); their modules reach modules_ once all have ended.
+    struct WarmShader {
+        ComPtr<ID3DBlob> code;
+        VkShaderModule module = VK_NULL_HANDLE;
+    };
+    struct Warmed {
+        uint64_t h;  // the key's hash as pipelines_ has it, or a pass's record's
+        bool pass;
+        VkPipeline pipeline;
+        uint64_t vs, ps;
+        ComPtr<ID3DBlob> vs_code, ps_code;
+    };
+    std::vector<PsoKey> warm_keys_;
+    std::vector<PassRecord> warm_passes_;
+    VkShaderModule warm_gs_[2] = {};  // the points' geometry shaders, plain and sprite, when a key draws points
+    std::vector<std::thread> warm_threads_;
+    std::mutex warm_lock_;
+    std::vector<Warmed> warm_done_;                          // under warm_lock_
+    std::unordered_map<uint64_t, WarmShader> warm_shaders_;  // under warm_lock_: the shaders read so far
+    std::atomic<uint32_t> warm_next_{0};
+    std::atomic<uint32_t> warm_running_{0};  // threads still at work
+    std::atomic<bool> warm_stop_{false};
+    std::chrono::steady_clock::time_point warm_from_;
+    uint32_t warm_count_ = 0;  // pipelines in the lists as the session found them
+    uint32_t warm_made_ = 0;
+    bool warm_on_ = false;  // threads were started and their work is not all taken yet
+    // the passes' pipelines made by the threads, by their record's hash, until the pass that needs one takes it
+    std::unordered_map<uint64_t, VkPipeline> warm_pass_;
+    FILE* pso_list_ = nullptr;
+    FILE* pass_list_ = nullptr;
+    std::unordered_set<uint64_t> pso_listed_;
+    std::unordered_set<uint64_t> pass_listed_;
+    bool lists_dirty_ = false;  // records written since the last flush
+    // what had to be made in the middle of the frames all the same, for the log: compiled shaders and pipelines
+    uint32_t new_shaders_ = 0;
+    uint32_t new_pipelines_ = 0;
+    uint64_t new_told_ = 0;  // presents_ when the log last had them
     std::unordered_map<uint64_t, VkSampler> samplers_;
 
     std::unordered_map<uint64_t, Target> targets_;
@@ -1022,6 +1108,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     // (said again at each Present, once a picture was drawn with its depth)
     g_sun_depth_ok.store(false, std::memory_order_relaxed);
     texturedumper::Update();
+    WarmStart();
     LOGR("vulkan: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     started_ = true;
     g_started++;
@@ -1031,8 +1118,14 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
 // another renderer may take the window next: the GPU finishes, the swap chain and the surface go
 VulkanBackend::~VulkanBackend() {
     if (started_) g_started--;
+    // (the threads that make the lists' pipelines use the device; what they made goes with the rest)
+    warm_stop_.store(true);
+    WarmTake(true);
+    if (pso_list_) std::fclose(pso_list_);
+    if (pass_list_) std::fclose(pass_list_);
     if (device_ && device_ready_) {
         vkDeviceWaitIdle(device_);
+        for (auto& [h, p] : warm_pass_) vkDestroyPipeline(device_, p, nullptr);
         if (ui_ready_) {
             std::lock_guard lock(app::UiLock());
             ImGui_ImplVulkan_Shutdown();
@@ -1776,7 +1869,14 @@ ID3DBlob* VulkanBackend::Compile(const std::string& src, const char* entry, cons
     auto it = blobs_.find(hash);
     if (it != blobs_.end()) return it->second.Get();
     PerfScope perf_compile{g_perf.compile};
+    // compiled before, in this session or an earlier one: the compile is what makes a new effect's first frame hitch
+    ComPtr<ID3DBlob> kept;
+    if (shader_cache::Load(hash, "spv", &kept) && SpirvWhole(kept.Get())) {
+        blobs_[hash] = kept;
+        return kept.Get();
+    }
     g_perf.shaders++;
+    new_shaders_++;
     std::string errors;
     ComPtr<ID3DBlob> code = CompileSpirv(src, entry, profile, errors);
     if (!code) {
@@ -1784,6 +1884,7 @@ ID3DBlob* VulkanBackend::Compile(const std::string& src, const char* entry, cons
         LOGE("%s", src.c_str());
     }
     blobs_[hash] = code;
+    if (code) shader_cache::Save(hash, "spv", code.Get());
     return code.Get();
 }
 
@@ -1860,42 +1961,67 @@ VkPipeline VulkanBackend::EnsurePassPipeline(const PassKey& k) {
     uint64_t ph;
     ID3DBlob* vs = Compile(k.hlsl, k.vs, "vs_6_0", vh);
     ID3DBlob* ps = Compile(k.hlsl, k.ps, "ps_6_0", ph);
-    VkShaderModule vm = vs ? EnsureModule(vh, vs) : VK_NULL_HANDLE;
-    VkShaderModule pm = ps ? EnsureModule(ph, ps) : VK_NULL_HANDLE;
+    if (!vs || !ps) return VK_NULL_HANDLE;
+    // the one the session's start made of the same shaders and settings
+    const PassRecord r{vh, ph, uint32_t(k.format), k.over, uint32_t(k.mask), k.shade, k.samples, 0};
+    uint64_t rh = Hash(&r, sizeof(r));
+    auto warm = warm_pass_.find(rh);
+    if (warm != warm_pass_.end()) {
+        p = warm->second;
+        warm_pass_.erase(warm);
+        return p;
+    }
+    VkShaderModule vm = EnsureModule(vh, vs);
+    VkShaderModule pm = EnsureModule(ph, ps);
     if (!vm || !pm) return VK_NULL_HANDLE;
+    new_pipelines_++;
+    p = MakePassPipeline(r, vm, pm);
+    if (!p) {
+        LOGE("vulkan: the %s pass's pipeline failed", k.ps);
+        return p;
+    }
+    // kept for the next session's start
+    if (pass_list_ && pass_listed_.size() < shader_cache::kListMax && pass_listed_.insert(rh).second) {
+        const Sealed<PassRecord> sealed{r, Seal(r)};
+        std::fwrite(&sealed, sizeof(sealed), 1, pass_list_);
+        lists_dirty_ = true;
+    }
+    return p;
+}
+
+// (run by the session's start too, on its threads: nothing here but the device is the renderer's)
+VkPipeline VulkanBackend::MakePassPipeline(const PassRecord& r, VkShaderModule vm, VkShaderModule pm) {
     VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.polygonMode = VK_POLYGON_MODE_FILL;
     rs.cullMode = VK_CULL_MODE_NONE;
     rs.lineWidth = 1;
     VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = k.mask;
-    if (k.over) {
+    blend.colorWriteMask = r.mask;
+    if (r.over) {
         blend.blendEnable = VK_TRUE;
         blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     }
-    if (k.shade) {
+    if (r.shade) {
         blend.blendEnable = VK_TRUE;
         blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
         blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     }
-    bool depth_only = k.format == VK_FORMAT_UNDEFINED;
+    bool depth_only = VkFormat(r.format) == VK_FORMAT_UNDEFINED;
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.depthTestEnable = ds.depthWriteEnable = depth_only;
     ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
     PipelineParts parts{.vs = vm, .gs = VK_NULL_HANDLE, .ps = pm, .input = &input,
                         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .raster = &rs, .depth = &ds,
-                        .blend = depth_only ? nullptr : &blend, .color = k.format,
+                        .blend = depth_only ? nullptr : &blend, .color = VkFormat(r.format),
                         .depth_format = depth_only ? kDepthVk : VK_FORMAT_UNDEFINED, .dynamic = kPassDynamic,
-                        .samples = k.samples};
-    p = CreateGraphicsPipeline(parts);
-    if (!p) LOGE("vulkan: the %s pass's pipeline failed", k.ps);
-    return p;
+                        .samples = r.samples};
+    return CreateGraphicsPipeline(parts);
 }
 
 // the full screen triangle into the open target: constants at b0 and b1, views at t0 to t3, the clamp samplers
@@ -2679,9 +2805,170 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob
     auto it = pipelines_.find(h);
     if (it != pipelines_.end()) return it->second;
     g_perf.psos++;
+    new_pipelines_++;
     VkPipeline p = CreatePipeline(k, vs, ps);
     pipelines_[h] = p;
+    // kept for the next session's start
+    if (p && pso_list_ && pso_listed_.size() < shader_cache::kListMax && pso_listed_.insert(h).second) {
+        const Sealed<PsoKey> sealed{k, Seal(k)};
+        std::fwrite(&sealed, sizeof(sealed), 1, pso_list_);
+        lists_dirty_ = true;
+    }
     return p;
+}
+
+// The lists of pipelines are read, and threads are started that make them. Read once, at the start: what this
+// session adds is for the next one.
+void VulkanBackend::WarmStart() {
+    if (pso_list_ || pass_list_ || warm_on_) return;
+    std::vector<Sealed<PsoKey>> keys;
+    std::vector<Sealed<PassRecord>> passes;
+    pso_list_ = shader_cache::OpenList("vulkan_pipelines", kPipelineListMagic, keys);
+    pass_list_ = shader_cache::OpenList("vulkan_passes", kPassListMagic, passes);
+    // (a list holds a pipeline once, unless two sessions wrote it at the same time)
+    for (const Sealed<PsoKey>& s : keys) {
+        if (s.seal == Seal(s.r) && pso_listed_.insert(Hash(&s.r, sizeof(s.r))).second) warm_keys_.push_back(s.r);
+    }
+    for (const Sealed<PassRecord>& s : passes) {
+        if (s.seal == Seal(s.r) && pass_listed_.insert(Hash(&s.r, sizeof(s.r))).second) warm_passes_.push_back(s.r);
+    }
+    warm_count_ = uint32_t(warm_keys_.size() + warm_passes_.size());
+    if (!warm_count_) return;
+    for (const PsoKey& k : warm_keys_) {
+        if (k.topo == uint32_t(Topology::Points)) warm_gs_[k.sprite != 0] = EnsurePointShader(k.sprite != 0);
+    }
+    // half the processor's threads, four at most: the title is starting on the others
+    uint32_t threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+    warm_running_.store(threads);
+    warm_from_ = std::chrono::steady_clock::now();
+    warm_on_ = true;
+    LOGR("vulkan: %u pipelines from earlier sessions are being made ready on %u threads", warm_count_, threads);
+    for (uint32_t i = 0; i < threads; i++) warm_threads_.emplace_back([this] { WarmRun(); });
+}
+
+// one of the threads: the next pipeline not yet taken, its shaders from the cache, made
+void VulkanBackend::WarmRun() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // a shader of the cache and its module: read and made once between the threads
+    auto shader = [this](uint64_t hash) {
+        {
+            std::lock_guard lock(warm_lock_);
+            auto it = warm_shaders_.find(hash);
+            if (it != warm_shaders_.end()) return it->second;
+        }
+        WarmShader s;
+        if (shader_cache::Load(hash, "spv", &s.code) && SpirvWhole(s.code.Get())) {
+            VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            ci.codeSize = s.code->GetBufferSize();
+            ci.pCode = static_cast<const uint32_t*>(s.code->GetBufferPointer());
+            if (vkCreateShaderModule(device_, &ci, nullptr, &s.module) != VK_SUCCESS) s.module = VK_NULL_HANDLE;
+        }
+        std::lock_guard lock(warm_lock_);
+        auto [it, added] = warm_shaders_.try_emplace(hash, s);
+        // (another thread was first: its module is the one used)
+        if (!added && s.module) vkDestroyShaderModule(device_, s.module, nullptr);
+        return it->second;
+    };
+    while (!warm_stop_.load()) {
+        uint32_t i = warm_next_.fetch_add(1);
+        if (i >= warm_count_) break;
+        Warmed w;
+        w.pass = i >= warm_keys_.size();
+        w.pipeline = VK_NULL_HANDLE;
+        if (w.pass) {
+            const PassRecord& r = warm_passes_[i - warm_keys_.size()];
+            w.h = Hash(&r, sizeof(r));
+            w.vs = r.vs;
+            w.ps = r.ps;
+            WarmShader vs = shader(r.vs);
+            WarmShader ps = shader(r.ps);
+            // its shaders are gone from the cache: left to the pass that needs it
+            if (!vs.module || !ps.module) continue;
+            w.vs_code = vs.code;
+            w.ps_code = ps.code;
+            w.pipeline = MakePassPipeline(r, vs.module, ps.module);
+        } else {
+            const PsoKey& k = warm_keys_[i];
+            w.h = Hash(&k, sizeof(k));
+            w.vs = k.vs;
+            w.ps = k.ps;
+            WarmShader vs = shader(k.vs);
+            WarmShader ps = k.ps ? shader(k.ps) : WarmShader{};  // (none: depth alone)
+            if (!vs.module || (k.ps && !ps.module)) continue;
+            bool points = k.topo == uint32_t(Topology::Points);
+            VkShaderModule gs = points ? warm_gs_[k.sprite != 0] : VK_NULL_HANDLE;
+            if (points && !gs) continue;
+            w.vs_code = vs.code;
+            w.ps_code = ps.code;
+            w.pipeline = MakePipeline(k, vs.module, ps.module, gs);
+        }
+        if (!w.pipeline) continue;
+        std::lock_guard lock(warm_lock_);
+        warm_done_.push_back(std::move(w));
+    }
+    warm_running_.fetch_sub(1);
+}
+
+// Present: what the threads have made since the last one becomes the draws' and the passes', unless one was made
+// for a draw meanwhile. end: the renderer is going, the threads are waited for.
+void VulkanBackend::WarmTake(bool end) {
+    if (lists_dirty_) {
+        if (pso_list_) std::fflush(pso_list_);
+        if (pass_list_) std::fflush(pass_list_);
+        lists_dirty_ = false;
+    }
+    // what the lists did not have, every ten seconds or so of frames while there is any
+    constexpr uint64_t kTellEvery = 600;
+    if ((new_shaders_ || new_pipelines_) && presents_ - new_told_ >= kTellEvery) {
+        LOGR("vulkan: %u shaders compiled and %u pipelines made during the frames (kept for the next start)",
+             new_shaders_, new_pipelines_);
+        new_shaders_ = new_pipelines_ = 0;
+        new_told_ = presents_;
+    }
+    if (!warm_on_) return;
+    if (end) {
+        for (std::thread& t : warm_threads_) t.join();
+    }
+    // (asked before the taking: threads that have ended have handed over all they made)
+    bool ended = warm_running_.load() == 0;
+    std::vector<Warmed> done;
+    {
+        std::lock_guard lock(warm_lock_);
+        done.swap(warm_done_);
+    }
+    for (Warmed& w : done) {
+        VkPipeline& slot = w.pass ? warm_pass_[w.h] : pipelines_[w.h];
+        if (slot) {
+            vkDestroyPipeline(device_, w.pipeline, nullptr);  // (never bound)
+        } else {
+            slot = w.pipeline;
+            warm_made_++;
+        }
+        blobs_.try_emplace(w.vs, w.vs_code);
+        if (w.ps) blobs_.try_emplace(w.ps, w.ps_code);
+    }
+    if (!ended) return;
+    if (!end) {
+        for (std::thread& t : warm_threads_) t.join();
+    }
+    warm_threads_.clear();
+    // the threads' modules become the draws', but where a draw made its own meanwhile
+    for (auto& [hash, s] : warm_shaders_) {
+        if (!s.module) continue;
+        VkShaderModule& have = modules_[hash];
+        if (!have) {
+            have = s.module;
+        } else if (have != s.module) {
+            vkDestroyShaderModule(device_, s.module, nullptr);
+        }
+    }
+    warm_shaders_.clear();
+    warm_keys_ = {};
+    warm_passes_ = {};
+    warm_on_ = false;
+    if (end) return;
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_from_).count();
+    LOGR("vulkan: %u of %u pipelines from earlier sessions ready after %.1f s", warm_made_, warm_count_, secs);
 }
 
 VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps) {
@@ -2691,6 +2978,14 @@ VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob
     VkShaderModule pm = ps ? EnsureModule(k.ps, ps) : VK_NULL_HANDLE;
     VkShaderModule gm = points ? EnsurePointShader(k.sprite != 0) : VK_NULL_HANDLE;
     if (!vm || (ps && !pm) || (points && !gm)) return VK_NULL_HANDLE;
+    VkPipeline p = MakePipeline(k, vm, pm, gm);
+    if (!p) LOGE("vulkan: pipeline creation failed");
+    return p;
+}
+
+// (run by the session's start too, on its threads: nothing here but the device is the renderer's)
+VkPipeline VulkanBackend::MakePipeline(const PsoKey& k, VkShaderModule vm, VkShaderModule pm, VkShaderModule gm) {
+    bool points = k.topo == uint32_t(Topology::Points);
     // ATTR0 to ATTR15 in register order, as the vertex shaders declare their inputs
     VkVertexInputAttributeDescription attrs[16];
     VkVertexInputBindingDescription binds[16];
@@ -2746,9 +3041,7 @@ VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob
                         .color = k.has_rt ? Vk(DXGI_FORMAT(k.rtfmt)) : VK_FORMAT_UNDEFINED,
                         .depth_format = !k.has_ds ? VK_FORMAT_UNDEFINED : k.sun ? kSunDepthVk : kDepthVk,
                         .dynamic = std::span(kDrawDynamic, dynamic), .samples = std::max(k.msaa, 1u)};
-    VkPipeline p = CreateGraphicsPipeline(parts);
-    if (!p) LOGE("vulkan: pipeline creation failed");
-    return p;
+    return CreateGraphicsPipeline(parts);
 }
 
 // a point is drawn as its whole console pixel, or a sprite as its square, by a geometry shader
@@ -4244,6 +4537,7 @@ void VulkanBackend::Present(const Surface& front) {
     frame_++;
     ResetFrame();
     ReleaseOldTextures();
+    WarmTake();
     CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
