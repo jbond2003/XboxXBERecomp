@@ -443,10 +443,12 @@ struct PassKey {
     VkFormat format;
     bool over = false;  // premultiplied colour over the target, which keeps its alpha
     VkColorComponentFlags mask = kAllChannels;
+    bool shade = false;  // the target's colour * a + rgb, its alpha kept
 };
 
 // what DrawPass draws: hlsl's two entry points over all of target, up to three images at t0 to t2, count floats of
-// constants at b1. hlsl is the pass's name too: one pointer for one text
+// constants at b1. hlsl is the pass's name too: one pointer for one text. shade lays the result on as colour * a +
+// rgb with the target's alpha kept, scissor keeps the draw inside it
 struct PassDraw {
     const char* hlsl;
     const char* vs_entry;
@@ -455,6 +457,8 @@ struct PassDraw {
     Image* src[3];
     const float* constants;
     size_t count;
+    bool shade = false;
+    const RECT* scissor = nullptr;
 };
 
 // Shrink's settings past the source and the size
@@ -673,6 +677,7 @@ private:
         float z;
         uint32_t stencil;
     };
+    void Occlusion(const State& s, const float p[4 * kOcclusionRects]);
     void DepthOfFieldStep(const State& s, uint32_t flags);
     void GunBlur(const State& s, float amount);
     void DepthOfField(const State& s, float amount);
@@ -778,6 +783,7 @@ private:
     Image out_[2];  // the frame and the panel, each drawn alone before they go out together
     // SMAA (app::Settings::smaa): its edges, its blend weights and the blended frame, and its two lookups
     Image smaa_[kSmaaTargets];
+    Image ao_[kAoTargets];
     Image smaa_lut_[2];
 
     // gpu::g_screenshot: the window's picture copied to the CPU's side by the frame that drew it, saved once the GPU
@@ -964,6 +970,7 @@ VulkanBackend::~VulkanBackend() {
         DestroyImage(lut_);
         for (Image& i : out_) DestroyImage(i);
         for (Image& i : smaa_) DestroyImage(i);
+        for (Image& i : ao_) DestroyImage(i);
         for (Image& i : smaa_lut_) DestroyImage(i);
         DestroyBuffer(shot_.picture);
         DestroyBuffer(shot_.panel);
@@ -1710,7 +1717,7 @@ uint64_t PassHash(const PassKey& k) {
     uint64_t h = Hash(&k.hlsl, sizeof(k.hlsl));
     h = Hash(k.vs, std::strlen(k.vs), h);
     h = Hash(k.ps, std::strlen(k.ps), h);
-    const uint32_t tail[3] = {uint32_t(k.format), uint32_t(k.over), uint32_t(k.mask)};
+    const uint32_t tail[4] = {uint32_t(k.format), uint32_t(k.over), uint32_t(k.mask), uint32_t(k.shade)};
     return Hash(tail, sizeof(tail), h);
 }
 
@@ -1738,6 +1745,13 @@ VkPipeline VulkanBackend::EnsurePassPipeline(const PassKey& k) {
         blend.blendEnable = VK_TRUE;
         blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    }
+    if (k.shade) {
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
         blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     }
@@ -1781,7 +1795,9 @@ void VulkanBackend::Blit(VkImageView src, const float uvrect[4], const BlitOptio
 
 // false when the pass's pipeline can't be made: nothing is drawn. The images read are made readable first
 bool VulkanBackend::DrawPass(const PassDraw& d) {
-    VkPipeline p = EnsurePassPipeline({d.hlsl, d.vs_entry, d.ps_entry, d.target->format});
+    PassKey key{d.hlsl, d.vs_entry, d.ps_entry, d.target->format};
+    key.shade = d.shade;
+    VkPipeline p = EnsurePassPipeline(key);
     if (!p) return false;
     VkImageView views[kStages] = {};
     for (int i = 0; i < 3; i++) {
@@ -1790,6 +1806,7 @@ bool VulkanBackend::DrawPass(const PassDraw& d) {
         views[i] = d.src[i]->view;
     }
     SetBlitTarget(*d.target);
+    if (d.scissor) SetScissor(*d.scissor);
     DrawFullScreen(p, d.constants, d.count * sizeof(float), views);
     return true;
 }
@@ -2792,7 +2809,15 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
                 flags, color, z);
     }
     // not D3DCLEAR values (backend.h): what a title asks of its picture beside the console's own
-    if (flags & (kClearSun | kClearSunView | kClearMirror | kClearOcclusion)) return;
+    if (flags & (kClearSun | kClearSunView | kClearMirror)) return;
+    if (flags & kClearOcclusion) {
+        if (count == kOcclusionRects && rects) {
+            float p[4 * kOcclusionRects];
+            std::memcpy(p, rects, sizeof(p));
+            Occlusion(s, p);
+        }
+        return;
+    }
     DepthOfFieldStep(s, flags);
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
@@ -2801,6 +2826,62 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
     for (Target* t : {rt, ds}) {
         if (t) ClearTarget(*t, s, c, rs);
     }
+}
+
+// multiplies occlusion from the scene's depth into its colour, p as d3d::Occlusion sends it. The frame's own scene
+// only: views drawn to smaller targets are left. The shade is the same in sun and shade here (d3d::SunOcclusion's
+// part needs the shadow picture)
+void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]) {
+    constexpr VkFormat kFormat = VK_FORMAT_R16G16_SFLOAT;  // kAoFormat
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || ds->w != rt->w || ds->h != rt->h) return;
+    const Viewport& v = s.viewport;
+    float sc = float(rt->w) / float(rt->gw);
+    RECT rect;
+    rect.left = std::clamp<LONG>(LONG(float(v.x) * sc), 0, LONG(rt->w));
+    rect.top = std::clamp<LONG>(LONG(float(v.y) * sc), 0, LONG(rt->h));
+    rect.right = std::clamp<LONG>(LONG(float(v.x + v.w) * sc), 0, LONG(rt->w));
+    rect.bottom = std::clamp<LONG>(LONG(float(v.y + v.h) * sc), 0, LONG(rt->h));
+    if (rect.right <= rect.left || rect.bottom <= rect.top || v.max_z <= v.min_z) return;
+    if (!ao_[kAoTargets - 1].image || ao_[0].w != rt->w || ao_[0].h != rt->h) {
+        for (Image& i : ao_) Retire(i);
+        for (Image& i : ao_) {
+            if (CreateImage({kFormat, rt->w, rt->h, kColorUsage}, i)) continue;
+            for (Image& made : ao_) Retire(made);
+            LOGE("vulkan: no %ux%u ambient occlusion target", rt->w, rt->h);
+            return;
+        }
+    }
+    if (cap_.file) {
+        CapStep(s.rt);
+        fprintf(cap_.file, "%04u occlusion rt %08X ds %08X\n", cap_.i++, s.rt.data, s.zs.data);
+    }
+    LOG_FIRST(1, "vulkan: ambient occlusion %s %ux%u, radius %.1f, projection %.4f %.4f, view z %.6f / (depth - %.8f)",
+              p[6] ? "GTAO" : "SSAO", rt->w, rt->h, p[7], 1 / p[0], 1 / p[1], p[4], p[5]);
+    // b1 of kAoHlsl: proj, zp with the viewport's depth range and the stored depth reversed, vp, opt (its step written
+    // per pass), fog, fog colour
+    float zr = v.max_z - v.min_z;
+    float w = float(rect.right - rect.left);
+    float h = float(rect.bottom - rect.top);
+    // (the title's depth is 1 - the stored one: taken from the constant here, where the small difference is kept)
+    float past = float(1.0 - (double(v.min_z) + double(p[5]) * double(zr)));
+    float c[kAoConstants] = {p[0], p[1], p[2], p[3], p[4] * zr, past, 0, 0,
+                             float(rect.left), float(rect.top), w, h, p[7], kAoMaxSpan * h, 0, 0,
+                             p[8], p[9], p[10], p[11] > 0 ? p[11] : 1.0f, p[12], p[13], p[14], 0};
+    PassDraw raw{kAoHlsl, "vs", p[6] ? "gtao" : "occlusion", &ao_[0], {&ds->img}, c, kAoConstants};
+    raw.scissor = &rect;
+    if (!DrawPass(raw)) return;
+    PassDraw across{kAoHlsl, "vs", "occlusion_blur", &ao_[1], {nullptr, &ao_[0]}, c, kAoConstants};
+    across.scissor = &rect;
+    c[kAoStepX] = 1;
+    if (!DrawPass(across)) return;
+    PassDraw down{kAoHlsl, "vs", "occlusion_apply", &rt->img, {nullptr, &ao_[1]}, c, kAoConstants};
+    down.scissor = &rect;
+    down.shade = true;
+    c[kAoStepX] = 0;
+    c[kAoStepY] = 1;
+    if (DrawPass(down)) rt->drawn = true;
 }
 
 // A title that draws the world, clears depth alone, draws the gun and clears depth again (g_dof's): the clear that

@@ -204,7 +204,8 @@ struct PassTexture {
 };
 
 // what DrawPass draws: hlsl's two entry points over all of a w x h target, up to three views at t0 to t2, count
-// floats of constants at b1; blend from 0 to 1 blends the result into the target by that much
+// floats of constants at b1; blend from 0 to 1 blends the result into the target by that much, shade lays it on as
+// colour * a + rgb with the target's alpha kept, scissor keeps the draw inside it
 struct PassDraw {
     const char* hlsl;
     const char* vs_entry;
@@ -215,6 +216,8 @@ struct PassDraw {
     const float* constants;
     size_t count;
     float blend = -1;
+    bool shade = false;
+    const RECT* scissor = nullptr;
 };
 
 // a draw's shaders, the geometry shader that draws points, and the input layout, null when one failed
@@ -358,6 +361,7 @@ private:
         float z;
         uint32_t stencil;
     };
+    void Occlusion(const State& s, const float p[4 * kOcclusionRects]);
     void DepthOfFieldStep(const State& s, uint32_t flags);
     void GunBlur(const State& s, float amount);
     void DepthOfField(const State& s, float amount);
@@ -437,6 +441,7 @@ private:
     ComPtr<ID3D11DepthStencilState> clear_depth_[4];  // by kClearZ | kClearStencil
     ComPtr<ID3D11BlendState> over_blend_;
     ComPtr<ID3D11BlendState> factor_blend_;  // by the blend factor: DrawPass's blend
+    ComPtr<ID3D11BlendState> shade_blend_;   // colour * a + rgb, alpha kept: DrawPass's shade
     ComPtr<ID3D11BlendState> channel_blend_[16];  // by colour write mask
     ComPtr<ID3D11SamplerState> blit_samplers_[4];  // linear at slot 0, point at 1 to 3
     std::unordered_map<uint64_t, Pass> passes_;
@@ -475,6 +480,7 @@ private:
     // SMAA (app::Settings::smaa): its edges, its blend weights and the blended frame, and its two lookups
     PassTexture smaa_[kSmaaTargets];
     PassTexture smaa_lut_[2];
+    PassTexture ao_[kAoTargets];
 
     ComPtr<ID3D11Texture2D> lut_;
     ComPtr<ID3D11ShaderResourceView> lut_srv_;
@@ -684,6 +690,11 @@ void D3D11Backend::CreatePassStates() {
     b.SrcBlend = b.SrcBlendAlpha = D3D11_BLEND_BLEND_FACTOR;
     b.DestBlend = b.DestBlendAlpha = D3D11_BLEND_INV_BLEND_FACTOR;
     dev_->CreateBlendState(&bd, &factor_blend_);
+    b.SrcBlend = D3D11_BLEND_ONE;
+    b.DestBlend = D3D11_BLEND_SRC_ALPHA;
+    b.SrcBlendAlpha = D3D11_BLEND_ZERO;
+    b.DestBlendAlpha = D3D11_BLEND_ONE;
+    dev_->CreateBlendState(&bd, &shade_blend_);
     // D3DCLEAR_TARGET_R/G/B/A are bits 4 to 7, Direct3D's write mask has the same order
     for (uint8_t mask = 0; mask < 16; mask++) {
         D3D11_BLEND_DESC cd{};
@@ -825,6 +836,8 @@ bool D3D11Backend::DrawPass(const PassDraw& d) {
         const float f[4] = {d.blend, d.blend, d.blend, d.blend};
         ctx_->OMSetBlendState(factor_blend_.Get(), f, 0xFFFFFFFF);
     }
+    if (d.shade) ctx_->OMSetBlendState(shade_blend_.Get(), nullptr, 0xFFFFFFFF);
+    if (d.scissor) ctx_->RSSetScissorRects(1, d.scissor);
     ctx_->Draw(3, 0);
     ctx_->PSSetShaderResources(0, 4, none);
     return true;
@@ -1838,7 +1851,15 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
                 flags, color, z);
     }
     // not D3DCLEAR values (backend.h): what a title asks of its picture beside the console's own
-    if (flags & (kClearSun | kClearSunView | kClearMirror | kClearOcclusion)) return;
+    if (flags & (kClearSun | kClearSunView | kClearMirror)) return;
+    if (flags & kClearOcclusion) {
+        if (count == kOcclusionRects && rects) {
+            float p[4 * kOcclusionRects];
+            std::memcpy(p, rects, sizeof(p));
+            Occlusion(s, p);
+        }
+        return;
+    }
     DepthOfFieldStep(s, flags);
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
@@ -1847,6 +1868,61 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
     for (Target* t : {rt, ds}) {
         if (t) ClearTarget(*t, s, c, rs);
     }
+}
+
+// multiplies occlusion from the scene's depth into its colour, p as d3d::Occlusion sends it. The frame's own scene
+// only: views drawn to smaller targets are left. The shade is the same in sun and shade here (d3d::SunOcclusion's
+// part needs the shadow picture)
+void D3D11Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects]) {
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || ds->w != rt->w || ds->h != rt->h) return;
+    const Viewport& v = s.viewport;
+    float sc = float(rt->w) / float(rt->gw);
+    RECT rect;
+    rect.left = std::clamp<LONG>(LONG(float(v.x) * sc), 0, LONG(rt->w));
+    rect.top = std::clamp<LONG>(LONG(float(v.y) * sc), 0, LONG(rt->h));
+    rect.right = std::clamp<LONG>(LONG(float(v.x + v.w) * sc), 0, LONG(rt->w));
+    rect.bottom = std::clamp<LONG>(LONG(float(v.y + v.h) * sc), 0, LONG(rt->h));
+    if (rect.right <= rect.left || rect.bottom <= rect.top || v.max_z <= v.min_z) return;
+    for (PassTexture& t : ao_) {
+        if (!EnsurePassTexture(t, kAoFormat, rt->w, rt->h)) {
+            LOGE("d3d11: no %ux%u ambient occlusion target", rt->w, rt->h);
+            return;
+        }
+    }
+    if (cap_.file) {
+        CapStep(s.rt);
+        fprintf(cap_.file, "%04u occlusion rt %08X ds %08X\n", cap_.i++, s.rt.data, s.zs.data);
+    }
+    LOG_FIRST(1, "d3d11: ambient occlusion %s %ux%u, radius %.1f, projection %.4f %.4f, view z %.6f / (depth - %.8f)",
+              p[6] ? "GTAO" : "SSAO", rt->w, rt->h, p[7], 1 / p[0], 1 / p[1], p[4], p[5]);
+    // b1 of kAoHlsl: proj, zp with the viewport's depth range and the stored depth reversed, vp, opt (its step written
+    // per pass), fog, fog colour
+    float zr = v.max_z - v.min_z;
+    float w = float(rect.right - rect.left);
+    float h = float(rect.bottom - rect.top);
+    // (the title's depth is 1 - the stored one: taken from the constant here, where the small difference is kept)
+    float past = float(1.0 - (double(v.min_z) + double(p[5]) * double(zr)));
+    float c[kAoConstants] = {p[0], p[1], p[2], p[3], p[4] * zr, past, 0, 0,
+                             float(rect.left), float(rect.top), w, h, p[7], kAoMaxSpan * h, 0, 0,
+                             p[8], p[9], p[10], p[11] > 0 ? p[11] : 1.0f, p[12], p[13], p[14], 0};
+    PassDraw raw{kAoHlsl, "vs", p[6] ? "gtao" : "occlusion", ao_[0].rtv.Get(), rt->w, rt->h, {ds->srv.Get()},
+                 c, kAoConstants};
+    raw.scissor = &rect;
+    if (!DrawPass(raw)) return;
+    PassDraw across{kAoHlsl, "vs", "occlusion_blur", ao_[1].rtv.Get(), rt->w, rt->h, {nullptr, ao_[0].srv.Get()},
+                    c, kAoConstants};
+    across.scissor = &rect;
+    c[kAoStepX] = 1;
+    if (!DrawPass(across)) return;
+    PassDraw down{kAoHlsl, "vs", "occlusion_apply", rt->rtv.Get(), rt->w, rt->h, {nullptr, ao_[1].srv.Get()},
+                  c, kAoConstants};
+    down.scissor = &rect;
+    down.shade = true;
+    c[kAoStepX] = 0;
+    c[kAoStepY] = 1;
+    if (DrawPass(down)) rt->drawn = true;
 }
 
 // A title that draws the world, clears depth alone, draws the gun and clears depth again (g_dof's): the clear that
