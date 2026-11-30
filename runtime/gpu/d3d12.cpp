@@ -826,7 +826,6 @@ private:
     void HdrKeep(const State& s);
     void SaveScreenshot(ID3D12Resource* back);
     void SaveHdrScreenshot();
-    void SavePicture(const std::vector<uint8_t>& px);
     ID3D12Resource* PrepareShownFrame(Target* t);
     ID3D12Resource* Smaa(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     struct SmaaLookup {
@@ -3782,23 +3781,13 @@ void D3D12Backend::UploadGammaRamp() {
 // shown (of format fmt) into the bound target of format rtv, as the picture in the window; with alpha, shown's own
 void D3D12Backend::BlitFrame(ID3D12Resource* shown, DXGI_FORMAT fmt, DXGI_FORMAT rtv, bool alpha) {
     // 16:9 when the console reports a widescreen display, else 4:3; wider when the title draws its frame for that
-    float aspect = app::ShownShape();
-    float w = float(bb_w_);
-    float h = float(bb_h_);
-    float vw = std::min(w, h * aspect);
-    float vh = vw / aspect;
-    float uv[4] = {0, 0, 1, 1};
-    D3D12_VIEWPORT vp{(w - vw) / 2, (h - vh) / 2, vw, vh, 0, 1};
-    app::FrameView view;
-    if (app::FrameBandView(w, h, view)) {  // the title shows a band of the frame only (its menus' own black bars cut)
-        uv[0] = view.u, uv[1] = view.v, uv[2] = view.uw, uv[3] = view.vh;
-        vp.TopLeftX = view.x, vp.TopLeftY = view.y, vp.Width = view.w, vp.Height = view.h;
-    }
+    FramePlace at = PlaceFrame(float(bb_w_), float(bb_h_));
+    D3D12_VIEWPORT vp{at.x, at.y, at.w, at.h, 0, 1};
     D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     cl_->RSSetViewports(1, &vp);
     cl_->RSSetScissorRects(1, &scissor);
     binds_ = {};
-    Blit(shown, fmt, uv, {.gamma = gamma_, .alpha = alpha, .rtv = rtv});
+    Blit(shown, fmt, at.uv, {.gamma = gamma_, .alpha = alpha, .rtv = rtv});
 }
 
 // what the frame shows: the target made readable, SMAA's blend of it when that is on
@@ -4053,7 +4042,7 @@ void D3D12Backend::SaveScreenshot(ID3D12Resource* back) {
         LOGW("d3d12: no picture of the window for a screenshot");
         return;
     }
-    SavePicture(px);
+    SaveWindowPicture(px, bb_w_, bb_h_);
 }
 
 // gpu::g_screenshot while the output is HDR10: a PNG holds an SDR picture, so it is put together from what
@@ -4075,35 +4064,7 @@ void D3D12Backend::SaveHdrScreenshot() {
         const uint8_t bgr[3] = {f[5], f[3], f[1]};
         for (int c = 0; c < 3; c++) u[c] = uint8_t(std::min<uint32_t>(u[c] + (bgr[c] * rest + 127) / 255, 255));
     }
-    SavePicture(panel);
-}
-
-// px, the window's picture in BGRA, cut to the frame's picture (BlitFrame's) and saved as a PNG beside the exe
-void D3D12Backend::SavePicture(const std::vector<uint8_t>& px) {
-    float w = float(bb_w_), h = float(bb_h_), aspect = app::ShownShape();
-    float vw = std::min(w, h * aspect), vh = vw / aspect;
-    float left = (w - vw) / 2, top = (h - vh) / 2;
-    app::FrameView view;
-    if (app::FrameBandView(w, h, view)) left = view.x, top = view.y, vw = view.w, vh = view.h;
-    uint32_t x0 = std::min(uint32_t(std::max(left + 0.5f, 0.0f)), bb_w_ - 1);
-    uint32_t y0 = std::min(uint32_t(std::max(top + 0.5f, 0.0f)), bb_h_ - 1);
-    uint32_t cw = std::clamp(uint32_t(vw + 0.5f), 1u, bb_w_ - x0), ch = std::clamp(uint32_t(vh + 0.5f), 1u, bb_h_ - y0);
-    std::vector<uint8_t> cut(size_t(cw) * ch * 4);
-    for (uint32_t y = 0; y < ch; y++)
-        std::memcpy(&cut[size_t(y) * cw * 4], &px[(size_t(y0 + y) * bb_w_ + x0) * 4], size_t(cw) * 4);
-    for (size_t i = 3; i < cut.size(); i += 4) cut[i] = 255;
-    std::error_code ec;
-    std::filesystem::path dir = app::ExeDir() / "screenshots";
-    std::filesystem::create_directories(dir, ec);
-    std::time_t now = std::time(nullptr);
-    std::tm local{};
-    localtime_s(&local, &now);
-    char stamp[40];
-    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", &local);
-    std::filesystem::path path = dir / (std::string(stamp) + ".png");
-    for (int n = 2; n < 100 && std::filesystem::exists(path, ec); n++)
-        path = dir / (std::string(stamp) + "_" + std::to_string(n) + ".png");
-    texturedumper::SavePng(std::move(path), cw, ch, std::move(cut));
+    SaveWindowPicture(panel, bb_w_, bb_h_);
 }
 
 void D3D12Backend::ReleaseOldTextures() {
@@ -4484,38 +4445,6 @@ bool D3D12Backend::ReadBack(ID3D12Resource* res, uint32_t w, uint32_t h, std::ve
     return true;
 }
 
-// BMP file and info header: byte offsets of the fields CapSave writes
-constexpr int kBmpHeaderBytes = 54;
-constexpr int kBmpFileSize = 2;
-constexpr int kBmpPixelOffset = 10;
-constexpr int kBmpInfoSize = 14;
-constexpr int kBmpWidth = 18;
-constexpr int kBmpHeight = 22;  // negative: rows top down
-constexpr int kBmpPlanes = 26;
-constexpr int kBmpBitCount = 28;
-constexpr int kBmpImageSize = 34;
-constexpr uint32_t kBmpInfoBytes = 40;
-
-// w x h BGRA pixels, rows top down
-static bool WriteBmpFile(const std::filesystem::path& path, uint32_t w, uint32_t h, const uint8_t* px) {
-    FILE* f = _wfopen(path.c_str(), L"wb");
-    if (!f) return false;
-    uint32_t bytes = w * h * 4;
-    uint8_t hd[kBmpHeaderBytes] = {'B', 'M'};  // BITMAPFILEHEADER and BITMAPINFOHEADER, top down 32 bit
-    auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
-    put(kBmpFileSize, kBmpHeaderBytes + bytes);
-    put(kBmpPixelOffset, kBmpHeaderBytes);
-    put(kBmpInfoSize, kBmpInfoBytes);
-    put(kBmpWidth, w);
-    put(kBmpHeight, uint32_t(-int32_t(h)));
-    hd[kBmpPlanes] = 1;
-    hd[kBmpBitCount] = 32;
-    put(kBmpImageSize, bytes);
-    bool ok = fwrite(hd, 1, kBmpHeaderBytes, f) == kBmpHeaderBytes && fwrite(px, 1, bytes, f) == bytes;
-    fclose(f);
-    return ok;
-}
-
 void D3D12Backend::CapSave(const CapImage& img, const char* name) {
     ComPtr<ID3D12Resource> down = Shrink(img.res, *img.state, img.fmt, img.w, img.h, {.mul = img.mul});
     std::vector<uint8_t> px;
@@ -4525,23 +4454,16 @@ void D3D12Backend::CapSave(const CapImage& img, const char* name) {
 // gpu::SaveFrame: the frame about to be presented, filtered to the asked width, its rows cut out and made opaque
 void D3D12Backend::SaveFrame(const Surface& front, const FrameSave& save) {
     Target* t = FindTarget(front, false);
-    uint32_t w = std::clamp<uint32_t>(save.width, 16, 4096), h = w * 3 / 4;
-    uint32_t top = std::min(uint32_t(std::max(save.top, 0.0f) * float(h)), h - 1);
-    uint32_t bottom = std::clamp(uint32_t(std::min(save.bottom, 1.0f) * float(h)), top + 1, h);
+    FrameSaveSize size = SaveSize(save);
     std::vector<uint8_t> px;
     D3D12_RESOURCE_STATES* st = nullptr;
     ID3D12Resource* flat = t ? Flat(*t, st) : nullptr;
-    ComPtr<ID3D12Resource> down = flat ? Shrink(flat, *st, t->fmt, w, h, {.mul = t->range}) : nullptr;
-    if (!down || !ReadBack(down.Get(), w, h, px)) {
+    ComPtr<ID3D12Resource> down = flat ? Shrink(flat, *st, t->fmt, size.w, size.h, {.mul = t->range}) : nullptr;
+    if (!down || !ReadBack(down.Get(), size.w, size.h, px)) {
         LOGW("d3d12: no picture of the frame for %s", save.path.filename().string().c_str());
         return;
     }
-    for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
-    std::filesystem::path part = save.path;
-    part += L".part";
-    std::error_code ec;
-    if (WriteBmpFile(part, w, bottom - top, px.data() + size_t(top) * w * 4)) std::filesystem::rename(part, save.path, ec);
-    LOGR("d3d12: frame saved as %s, %ux%u", save.path.filename().string().c_str(), w, bottom - top);
+    WriteFrameSave(save, px, "d3d12");
 }
 
 void D3D12Backend::CapSave(Target& t, const char* name) {

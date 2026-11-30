@@ -27,6 +27,7 @@
 #include "core/log.h"
 #include "gpu/backend_common.h"
 #include "gpu/spirv.h"
+#include "gpu/texture_override.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -397,7 +398,7 @@ struct Tex {
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     Tex* swap = nullptr;        // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
-    uint32_t pack_gen = 0;      // texturedumper::Generation the key was taken at, 0 after new bytes
+    uint32_t pack_gen = 0;      // latch_gen_ the key was taken at, 0 after new bytes
 };
 
 // a draw's four texture stages: BindStageTexturesAndTargets fills them, the constants, views and samplers read them
@@ -530,6 +531,7 @@ public:
     void GetReport(uint32_t report) override { reports_.push_back({report, counted_}); }
     void WaitGpuFrame(uint64_t n) override;
     bool Lost() override { return lost_; }
+    void HoldFrame() override { hold_.pending = true; }
 
 private:
     struct Frame {
@@ -621,6 +623,7 @@ private:
     void UploadTexture(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours);
     void UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const std::vector<uint8_t>& px, uint32_t pitch);
     void LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint32_t* colours);
+    Tex* OverrideTexture(std::shared_ptr<const texture_override::Picture> pic);
     void LatchPackImage(Tex& tx);
     void CreatePackTexture(Tex& r, const texturedumper::Image& img);
     void ReleasePackTextures();
@@ -667,6 +670,8 @@ private:
 
     // Present, in call order, each callee right after its caller
     void FinishCapture(const Surface& front);
+    void SaveFrame(const Surface& front, const FrameSave& save);
+    void FinishScreenshot();
     void DetectHdr();
     void ResizeSwap();
     bool CreateSwapChain(uint32_t w, uint32_t h, bool vsync, bool hdr);
@@ -676,7 +681,8 @@ private:
     bool Acquire(VkSemaphore acquired, uint32_t& index);
     void DrawFrame(Target* t, uint32_t index);
     bool EnsureOutTargets();
-    void DrawHdr10Frame(Target* t, Image& bb);
+    void DrawHdr10Frame(Target* t, Image& bb, bool shot);
+    void DrawShotFrame(Target* t, Image& bb);
     void BlitFrame(Target& t);
     void RenderUi();
     void PresentImage(uint32_t index);
@@ -747,6 +753,17 @@ private:
     float paper_nits_ = kDefaultPaperNits;
     Image out_[2];  // the frame and the panel, each drawn alone before they go out together
 
+    // gpu::g_screenshot: the window's picture copied to the CPU's side by the frame that drew it, saved once the GPU
+    // is past that frame. On an HDR10 swap chain the frame and the panel apart, put together when saved
+    struct Shot {
+        Buffer picture, panel;
+        uint32_t w = 0, h = 0;
+        uint64_t value = 0;  // the submit the copies are in, 0 until it is known
+        bool taken = false;  // this frame recorded the copies
+    };
+    Shot shot_;
+    FrameHold hold_;
+
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     std::vector<Image> swap_images_;
     std::vector<VkSemaphore> rendered_;  // per swap chain image, waited by its present
@@ -781,6 +798,14 @@ private:
     uint32_t recent_used_next_ = 0;
     std::unordered_map<uint64_t, Tex> textures_;  // by data address, a P8 texture's with its palette's above
     std::unordered_map<uint64_t, Tex> pack_textures_;  // texture pack images by key, kept for the run
+    // the title's own pictures (texture_override), until what it gives changes
+    std::unordered_map<const texture_override::Picture*, std::pair<std::shared_ptr<const texture_override::Picture>, Tex>>
+        override_textures_;
+    // moves when a texture's replacement may be another: the pack's settings, the title's pictures, the output's size
+    uint32_t latch_gen_ = 1;
+    uint32_t dump_gen_ = 0;
+    uint32_t override_ver_ = 0;
+    float override_scale_ = 0;
     Target* bound_rt_ = nullptr;
     Target* bound_ds_ = nullptr;
     Target* draw_rt_ = nullptr;  // the draw's targets, the bound ones go when a texture's target is made again
@@ -885,6 +910,7 @@ VulkanBackend::~VulkanBackend() {
         }
         for (auto& [key, tx] : textures_) DestroyImage(tx.img);
         for (auto& [key, tx] : pack_textures_) DestroyImage(tx.img);
+        for (auto& entry : override_textures_) DestroyImage(entry.second.second.img);
         for (auto& [data, l] : late_) {
             for (Buffer& b : l.rb) DestroyBuffer(b);
             DestroyImage(l.down);
@@ -906,6 +932,8 @@ VulkanBackend::~VulkanBackend() {
         for (Image& d : dummy_) DestroyImage(d);
         DestroyImage(lut_);
         for (Image& i : out_) DestroyImage(i);
+        DestroyBuffer(shot_.picture);
+        DestroyBuffer(shot_.panel);
         vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
         vkDestroyPipelineLayout(device_, layout_, nullptr);
         vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
@@ -2042,7 +2070,7 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
             tx.pack_gen = 0;
         }
     }
-    if (tx.pack_gen != texturedumper::Generation()) LatchPackKey(tx, d, fi, colours);
+    if (tx.pack_gen != latch_gen_) LatchPackKey(tx, d, fi, colours);
     if (tx.pack_key) LatchPackImage(tx);
     const Tex& drawn = tx.swap ? *tx.swap : tx;
     stages.levels[stage] = drawn.levels;
@@ -2128,12 +2156,36 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const uint8_t* 
 // after new bytes or a texture setting change: the name the pack and the dumps know the bytes by
 void VulkanBackend::LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint32_t* colours) {
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
-    tx.pack_gen = texturedumper::Generation();
+    tx.pack_gen = latch_gen_;
     tx.swap = nullptr;
     uint64_t key = texturedumper::Key(d, fi, p, colours);
     texturedumper::Dump(key, d, p, colours);
     // dumping alone keys the bytes too: the pack image is not drawn then
     tx.pack_key = texturedumper::Replacing() ? key : 0;
+    // the title's own picture comes before the pack's
+    if (auto pic = texture_override::Find(d, p, scale_)) {
+        tx.swap = OverrideTexture(std::move(pic));
+        tx.pack_key = 0;
+    }
+}
+
+// a GPU copy of the title's picture, made once for each picture it hands out
+Tex* VulkanBackend::OverrideTexture(std::shared_ptr<const texture_override::Picture> pic) {
+    auto it = override_textures_.find(pic.get());
+    if (it == override_textures_.end()) {
+        texturedumper::Image img;
+        img.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        img.width = pic->width;
+        img.height = pic->height;
+        img.levels.resize(1);
+        img.levels[0].pitch = pic->width * 4;
+        img.levels[0].px.resize(pic->argb.size() * 4);
+        std::memcpy(img.levels[0].px.data(), pic->argb.data(), img.levels[0].px.size());  // 0xAARRGGBB is BGRA in memory
+        const texture_override::Picture* id = pic.get();
+        it = override_textures_.emplace(id, std::make_pair(std::move(pic), Tex{})).first;
+        CreatePackTexture(it->second.second, img);
+    }
+    return it->second.second.img.image ? &it->second.second : nullptr;
 }
 
 // the pack image for tx's bytes once it has loaded; textures with the same bytes share its GPU copy
@@ -2485,6 +2537,7 @@ void VulkanBackend::DrawGeometry(const Assembled& a) {
 }
 
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
+    hold_.drew = true;
     if (SpriteOnStage3(s, prim)) {
         Draw(SpriteStageZero(s), prim, start, count, indices);
         return;
@@ -2668,6 +2721,7 @@ void VulkanBackend::ClearChannels(Target& t, const float col[4], uint8_t mask, c
 
 void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
                           float z, uint32_t stencil) {
+    hold_.drew = true;
     PerfScope perf_clear{g_perf.clear};
     if (cap_.file) {
         CapStep(s.rt);
@@ -2763,6 +2817,7 @@ void VulkanBackend::CopyByRegion(Target& src_t, Target& dst_t, const CopyList& l
 
 void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
                          uint32_t dst_points, float src_kx, float src_ky) {
+    hold_.drew = true;
     PerfScope perf_copy{g_perf.copy};
     Target* src_t = FindTarget(src, false);
     if (cap_.file) {
@@ -2919,6 +2974,7 @@ bool VulkanBackend::CreateSwapChain(uint32_t w, uint32_t h, bool vsync, bool hdr
     }
     bb_w_ = extent.width;
     bb_h_ = extent.height;
+    app::g_window_shape.store(float(bb_w_) / float(bb_h_), std::memory_order_relaxed);
     vsync_ = vsync;
     hdr_want_ = hdr;
     hdr_out_ = hdr10;
@@ -2981,13 +3037,20 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     Image& bb = swap_images_[index];
     // what the image held is not kept
     bb.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // one screenshot at a time: the next waits for the last to be saved
+    bool shot = !shot_.picture.buffer && g_screenshot.exchange(false);
     if (hdr_out_) {
         // without its targets an HDR10 swap chain image stays black
         if (EnsureOutTargets()) {
-            DrawHdr10Frame(t, bb);
+            DrawHdr10Frame(t, bb, shot);
         } else {
             ClearImage(bb);
         }
+        Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        return;
+    }
+    if (shot) {
+        DrawShotFrame(t, bb);
         Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         return;
     }
@@ -3011,8 +3074,75 @@ bool VulkanBackend::EnsureOutTargets() {
     return true;
 }
 
-// the frame and the panel each into a target of their own, then both into the swap chain image at SDR white
-void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb) {
+// gpu::g_screenshot on an SDR swap chain: the window's picture drawn into an image of its own, which a copy for the
+// CPU's side is taken of, and then shown as it is. A swap chain image is not read: the driver need not allow it
+void VulkanBackend::DrawShotFrame(Target* t, Image& bb) {
+    Image pic;
+    uint64_t bytes = uint64_t(bb_w_) * bb_h_ * 4;
+    bool ok = CreateImage({kSwapFormat, bb_w_, bb_h_, kColorUsage}, pic) &&
+              CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, shot_.picture);
+    if (!ok) {
+        DestroyBuffer(shot_.picture);
+        LOGW("vulkan: no picture of the window for a screenshot");
+    }
+    Image& to = ok ? pic : bb;
+    BeginRendering(&to, nullptr);
+    VkClearAttachment black{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+    black.clearValue.color.float32[3] = 1;
+    VkClearRect all{{{0, 0}, {bb_w_, bb_h_}}, 0, 1};
+    vkCmdClearAttachments(Cmd(), 1, &black, 1, &all);
+    if (t) BlitFrame(*t);
+    RenderUi();
+    if (ok) {
+        CopyToBuffer(pic, shot_.picture, bb_w_, bb_h_);
+        shot_.w = bb_w_;
+        shot_.h = bb_h_;
+        shot_.taken = true;
+        Transition(pic, kReadOnly);
+        SetBlitTarget(bb);
+        float uv[4] = {0, 0, 1, 1};
+        Blit(pic.view, uv, {});
+    }
+    Retire(pic);
+}
+
+// the copies a screenshot's frame took, once the GPU is past it: saved as the window's picture
+void VulkanBackend::FinishScreenshot() {
+    if (!shot_.picture.buffer || !shot_.value || shot_.value > Completed()) return;
+    size_t bytes = size_t(shot_.w) * shot_.h * 4;
+    std::vector<uint8_t> px(shot_.picture.mem.map, shot_.picture.mem.map + bytes);
+    if (shot_.panel.buffer) {
+        // an HDR10 frame: the panel, its colour multiplied by its alpha already, over the frame
+        const uint8_t* u = shot_.panel.mem.map;
+        for (size_t i = 0; i < bytes; i += 4) {
+            uint32_t rest = 255 - u[i + 3];
+            for (int c = 0; c < 3; c++) px[i + c] = uint8_t(std::min<uint32_t>(u[i + c] + (px[i + c] * rest + 127) / 255, 255));
+        }
+    }
+    DestroyBuffer(shot_.picture);
+    DestroyBuffer(shot_.panel);
+    SaveWindowPicture(px, shot_.w, shot_.h);
+    shot_ = {};
+}
+
+// gpu::SaveFrame: the frame about to be presented, filtered to the asked width, its rows cut out and made opaque
+void VulkanBackend::SaveFrame(const Surface& front, const FrameSave& save) {
+    Target* t = FindTarget(front, false);
+    FrameSaveSize size = SaveSize(save);
+    Image down;
+    std::vector<uint8_t> px;
+    bool read = t && Shrink(t->img, down, size.w, size.h, {.mul = t->range}) && ReadBack(down, size.w, size.h, px);
+    Retire(down);
+    if (!read) {
+        LOGW("vulkan: no picture of the frame for %s", save.path.filename().string().c_str());
+        return;
+    }
+    WriteFrameSave(save, px, "vulkan");
+}
+
+// the frame and the panel each into a target of their own, then both into the swap chain image at SDR white; shot: a
+// copy of each is taken for a screenshot (a PNG holds an SDR picture)
+void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb, bool shot) {
     VkPipeline p = EnsurePassPipeline({kSdrHdr10Hlsl, "vs", "psmain", bb.format});
     if (!p) return;
     for (Image& o : out_) ClearImage(o);
@@ -3020,6 +3150,18 @@ void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb) {
     if (t) BlitFrame(*t);
     SetBlitTarget(out_[1]);
     RenderUi();
+    uint64_t bytes = uint64_t(bb_w_) * bb_h_ * 4;
+    if (shot && CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, shot_.picture) &&
+        CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, shot_.panel)) {
+        CopyToBuffer(out_[0], shot_.picture, bb_w_, bb_h_);
+        CopyToBuffer(out_[1], shot_.panel, bb_w_, bb_h_);
+        shot_.w = bb_w_;
+        shot_.h = bb_h_;
+        shot_.taken = true;
+    } else if (shot) {
+        DestroyBuffer(shot_.picture);
+        LOGW("vulkan: no picture of the window for a screenshot");
+    }
     Transition(out_[0], kReadOnly);
     Transition(out_[1], kReadOnly);
     SetBlitTarget(bb);
@@ -3029,17 +3171,10 @@ void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb) {
 }
 
 void VulkanBackend::BlitFrame(Target& t) {
-    // 16:9 when the console reports a widescreen display, else 4:3
-    bool wide = app::Widescreen();
-    float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
-    float w = float(bb_w_);
-    float h = float(bb_h_);
-    float vw = std::min(w, h * aspect);
-    float vh = vw / aspect;
-    float uv[4] = {0, 0, 1, 1};
-    SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+    FramePlace at = PlaceFrame(float(bb_w_), float(bb_h_));
+    SetViewport(at.x, at.y, at.w, at.h);
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
-    Blit(t.img.view, uv, {.gamma = gamma_});
+    Blit(t.img.view, at.uv, {.gamma = gamma_});
 }
 
 void VulkanBackend::RenderUi() {
@@ -3105,10 +3240,22 @@ void VulkanBackend::Present(const Surface& front) {
     } else if (g_capture.exchange(false) && CaptureOn()) {
         StartCapture(cap_);
     }
+    FinishScreenshot();
+    if (auto save = TakeFrameSave()) SaveFrame(front, *save);
     DetectHdr();
     ResizeSwap();
-    Target* t = EnsureTarget(front, false);
-    if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
+    // HoldFrame: the picture drawn last is shown until the title draws again
+    Target* t = nullptr;
+    if (hold_.Again(presents_)) {
+        for (auto& [key, target] : targets_)
+            if (!target.depth && target.data == hold_.shown) t = &target;
+    }
+    if (!t) {
+        t = EnsureTarget(front, false);
+        if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
+        hold_.shown = t ? t->data : 0;
+    }
+    hold_.drew = false;
     if (ramp_dirty_) UploadGammaRamp();
     Frame& f = CurrentFrame();
     uint32_t index = 0;
@@ -3119,6 +3266,8 @@ void VulkanBackend::Present(const Surface& front) {
     Presenting p{f.acquired, show ? rendered_[index] : VK_NULL_HANDLE};
     Submit(false, show ? &p : nullptr);
     present_value_[presents_ % (kFrames + 1)].store(value_);
+    if (shot_.taken) shot_.value = value_;
+    shot_.taken = false;
     if (show) {
         perf_swap = PerfClock::now();
         PresentImage(index);
@@ -3142,6 +3291,19 @@ void VulkanBackend::WaitGpuFrame(uint64_t n) { WaitValue(present_value_[n % (kFr
 void VulkanBackend::ApplySettings() {
     if (texturedumper::Update()) ReleasePackTextures();
     float want = app::RenderScale(guest_h_);
+    // a new pack setting, new pictures from the title or a new output size: every texture lets go of its old copy and
+    // looks again before it draws
+    uint32_t dump_gen = texturedumper::Generation(), override_ver = texture_override::Version();
+    if (dump_gen != dump_gen_ || override_ver != override_ver_ || want != override_scale_) {
+        if (override_ver != override_ver_ || want != override_scale_) {
+            for (auto& entry : override_textures_) Retire(entry.second.second.img);
+            override_textures_.clear();
+        }
+        dump_gen_ = dump_gen;
+        override_ver_ = override_ver;
+        override_scale_ = want;
+        latch_gen_++;
+    }
     if (std::fabs(want - scale_) <= 1e-4f) return;
     ReleaseTargets();
     scale_ = want;

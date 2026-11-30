@@ -6,12 +6,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <cwchar>
+#include <system_error>
 #include <vector>
 
 #include "app/app.h"
 #include "core/log.h"
 #include "gpu/ext.h"
+#include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -826,6 +829,91 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
     fwrite(hd, 1, kBmpHeaderBytes, f);
     fwrite(px.data(), 1, px.size(), f);
     fclose(f);
+}
+
+bool WriteBmpFile(const std::filesystem::path& path, uint32_t w, uint32_t h, const uint8_t* px) {
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return false;
+    uint32_t bytes = w * h * 4;
+    uint8_t hd[kBmpHeaderBytes] = {'B', 'M'};  // BITMAPFILEHEADER and BITMAPINFOHEADER, top down 32 bit
+    auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
+    put(kBmpFileSize, kBmpHeaderBytes + bytes);
+    put(kBmpPixelOffset, kBmpHeaderBytes);
+    put(kBmpInfoSize, kBmpInfoBytes);
+    put(kBmpWidth, w);
+    put(kBmpHeight, uint32_t(-int32_t(h)));
+    hd[kBmpPlanes] = 1;
+    hd[kBmpBitCount] = 32;
+    put(kBmpImageSize, bytes);
+    bool ok = fwrite(hd, 1, kBmpHeaderBytes, f) == kBmpHeaderBytes && fwrite(px, 1, bytes, f) == bytes;
+    fclose(f);
+    return ok;
+}
+
+FramePlace PlaceFrame(float w, float h) {
+    float aspect = app::ShownShape();
+    float vw = std::min(w, h * aspect);
+    float vh = vw / aspect;
+    FramePlace at{(w - vw) / 2, (h - vh) / 2, vw, vh, {0, 0, 1, 1}};
+    app::FrameView view;
+    if (app::FrameBandView(w, h, view)) {  // the title shows a band of the frame only (its menus' own black bars cut)
+        at = {view.x, view.y, view.w, view.h, {view.u, view.v, view.uw, view.vh}};
+    }
+    return at;
+}
+
+bool FrameHold::Again(uint64_t presents) {
+    constexpr uint64_t kHoldPresents = 600;  // a hold lasts until a frame draws again, ten seconds at most
+    bool start = pending;
+    pending = false;
+    if (start) {
+        on = true;
+        from = presents;
+    } else if (on && (drew || presents - from > kHoldPresents)) {
+        on = false;
+    }
+    return on && !drew && shown;
+}
+
+void SaveWindowPicture(const std::vector<uint8_t>& px, uint32_t w, uint32_t h) {
+    FramePlace at = PlaceFrame(float(w), float(h));
+    uint32_t x0 = std::min(uint32_t(std::max(at.x + 0.5f, 0.0f)), w - 1);
+    uint32_t y0 = std::min(uint32_t(std::max(at.y + 0.5f, 0.0f)), h - 1);
+    uint32_t cw = std::clamp(uint32_t(at.w + 0.5f), 1u, w - x0), ch = std::clamp(uint32_t(at.h + 0.5f), 1u, h - y0);
+    std::vector<uint8_t> cut(size_t(cw) * ch * 4);
+    for (uint32_t y = 0; y < ch; y++)
+        std::memcpy(&cut[size_t(y) * cw * 4], &px[(size_t(y0 + y) * w + x0) * 4], size_t(cw) * 4);
+    for (size_t i = 3; i < cut.size(); i += 4) cut[i] = 255;
+    std::error_code ec;
+    std::filesystem::path dir = app::ExeDir() / "screenshots";
+    std::filesystem::create_directories(dir, ec);
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_s(&local, &now);
+    char stamp[40];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", &local);
+    std::filesystem::path path = dir / (std::string(stamp) + ".png");
+    for (int n = 2; n < 100 && std::filesystem::exists(path, ec); n++)
+        path = dir / (std::string(stamp) + "_" + std::to_string(n) + ".png");
+    texturedumper::SavePng(std::move(path), cw, ch, std::move(cut));
+}
+
+FrameSaveSize SaveSize(const FrameSave& save) {
+    uint32_t w = std::clamp<uint32_t>(save.width, 16, 4096);
+    return {w, w * 3 / 4};
+}
+
+void WriteFrameSave(const FrameSave& save, std::vector<uint8_t>& px, const char* api) {
+    FrameSaveSize size = SaveSize(save);
+    uint32_t w = size.w, h = size.h;
+    uint32_t top = std::min(uint32_t(std::max(save.top, 0.0f) * float(h)), h - 1);
+    uint32_t bottom = std::clamp(uint32_t(std::min(save.bottom, 1.0f) * float(h)), top + 1, h);
+    for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+    std::filesystem::path part = save.path;
+    part += L".part";
+    std::error_code ec;
+    if (WriteBmpFile(part, w, bottom - top, px.data() + size_t(top) * w * 4)) std::filesystem::rename(part, save.path, ec);
+    LOGR("%s: frame saved as %s, %ux%u", api, save.path.filename().string().c_str(), w, bottom - top);
 }
 
 app::Renderer Renderer(app::Renderer setting) { return g_extension ? app::Renderer::D3D12 : setting; }

@@ -32,6 +32,7 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend_common.h"
+#include "gpu/texture_override.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -168,7 +169,7 @@ struct Tex {
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     const Tex* swap = nullptr;  // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
-    uint32_t pack_gen = 0;      // texturedumper::Generation the key was taken at, 0 after new bytes
+    uint32_t pack_gen = 0;      // latch_gen_ the key was taken at, 0 after new bytes
 };
 
 // a draw's four texture stages: BindStageTexturesAndTargets fills them, the constants, views and samplers read them
@@ -249,6 +250,7 @@ public:
     void ClearReport() override { counted_.clear(); }
     void GetReport(uint32_t report) override { reports_.push_back({report, counted_}); }
     bool Lost() override { return dev_ && FAILED(dev_->GetDeviceRemovedReason()); }
+    void HoldFrame() override { hold_.pending = true; }
 
 private:
     // Init, in order, each callee right after its caller
@@ -295,6 +297,7 @@ private:
     void UploadTexture(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours);
     void UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const std::vector<uint8_t>& px, uint32_t pitch);
     void LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint32_t* colours);
+    const Tex* OverrideTexture(std::shared_ptr<const texture_override::Picture> pic);
     void LatchPackImage(Tex& tx);
     void CreatePackTexture(Tex& r, const texturedumper::Image& img);
     void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh);
@@ -340,11 +343,13 @@ private:
 
     // Present, in call order, each callee right after its caller
     void FinishCapture(const Surface& front);
+    void SaveFrame(const Surface& front, const FrameSave& save);
     void ResizeSwap();
     void UploadGammaRamp();
     void DrawFrame(Target* t);
     void BlitFrame(Target& t);
     void RenderUi();
+    void SaveScreenshot();
     void PollLate();
     void ReleaseOldTextures();
     void CountFps();
@@ -414,6 +419,14 @@ private:
     uint32_t recent_used_next_ = 0;
     std::unordered_map<uint64_t, Tex> textures_;  // by data address, a P8 texture's with its palette's above
     std::unordered_map<uint64_t, Tex> pack_textures_;  // texture pack images by key, kept for the run
+    // the title's own pictures (texture_override), until what it gives changes
+    std::unordered_map<const texture_override::Picture*, std::pair<std::shared_ptr<const texture_override::Picture>, Tex>>
+        override_textures_;
+    // moves when a texture's replacement may be another: the pack's settings, the title's pictures, the output's size
+    uint32_t latch_gen_ = 1;
+    uint32_t dump_gen_ = 0;
+    uint32_t override_ver_ = 0;
+    float override_scale_ = 0;
     Target* bound_rt_ = nullptr;
     Target* bound_ds_ = nullptr;
     Target* draw_rt_ = nullptr;  // the draw's targets, the bound ones go when a texture's copy is drawn
@@ -474,6 +487,7 @@ private:
 
     Assembled asm_;  // kept between draws for its buffers
     uint64_t presents_ = 0;
+    FrameHold hold_;
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
     uint64_t fps_n_ = 0;
@@ -553,6 +567,7 @@ bool D3D11Backend::CreateSwapChain(HWND hwnd) {
     GetClientRect(hwnd, &rc);
     bb_w_ = std::max<LONG>(rc.right - rc.left, 1);
     bb_h_ = std::max<LONG>(rc.bottom - rc.top, 1);
+    app::g_window_shape.store(float(bb_w_) / float(bb_h_), std::memory_order_relaxed);
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Width = bb_w_;
     sd.Height = bb_h_;
@@ -1051,7 +1066,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindGuestTexture(const State& s, int sta
             tx.pack_gen = 0;
         }
     }
-    if (tx.pack_gen != texturedumper::Generation()) LatchPackKey(tx, d, fi, colours);
+    if (tx.pack_gen != latch_gen_) LatchPackKey(tx, d, fi, colours);
     if (tx.pack_key) LatchPackImage(tx);
     const Tex& drawn = tx.swap ? *tx.swap : tx;
     stages.levels[stage] = drawn.levels;
@@ -1152,12 +1167,36 @@ void D3D11Backend::UploadTexture(Tex& tx, const TextureDesc& d, const uint8_t* p
 // after new bytes or a texture setting change: the name the pack and the dumps know the bytes by
 void D3D11Backend::LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint32_t* colours) {
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
-    tx.pack_gen = texturedumper::Generation();
+    tx.pack_gen = latch_gen_;
     tx.swap = nullptr;
     uint64_t key = texturedumper::Key(d, fi, p, colours);
     texturedumper::Dump(key, d, p, colours);
     // dumping alone keys the bytes too: the pack image is not drawn then
     tx.pack_key = texturedumper::Replacing() ? key : 0;
+    // the title's own picture comes before the pack's
+    if (auto pic = texture_override::Find(d, p, scale_)) {
+        tx.swap = OverrideTexture(std::move(pic));
+        tx.pack_key = 0;
+    }
+}
+
+// a GPU copy of the title's picture, made once for each picture it hands out
+const Tex* D3D11Backend::OverrideTexture(std::shared_ptr<const texture_override::Picture> pic) {
+    auto it = override_textures_.find(pic.get());
+    if (it == override_textures_.end()) {
+        texturedumper::Image img;
+        img.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        img.width = pic->width;
+        img.height = pic->height;
+        img.levels.resize(1);
+        img.levels[0].pitch = pic->width * 4;
+        img.levels[0].px.resize(pic->argb.size() * 4);
+        std::memcpy(img.levels[0].px.data(), pic->argb.data(), img.levels[0].px.size());  // 0xAARRGGBB is BGRA in memory
+        const texture_override::Picture* id = pic.get();
+        it = override_textures_.emplace(id, std::make_pair(std::move(pic), Tex{})).first;
+        CreatePackTexture(it->second.second, img);
+    }
+    return it->second.second.srv ? &it->second.second : nullptr;
 }
 
 // the pack image for tx's bytes once it has loaded; textures with the same bytes share its GPU copy
@@ -1470,6 +1509,7 @@ void D3D11Backend::DrawGeometry(const Assembled& a) {
 }
 
 void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
+    hold_.drew = true;
     if (SpriteOnStage3(s, prim)) {
         Draw(SpriteStageZero(s), prim, start, count, indices);
         return;
@@ -1684,6 +1724,7 @@ void D3D11Backend::ClearRects(Target& t, const ClearArgs& c, const float col[4],
 
 void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                          uint32_t stencil) {
+    hold_.drew = true;
     PerfScope perf_clear{g_perf.clear};
     if (cap_.file) {
         CapStep(s.rt);
@@ -1764,6 +1805,7 @@ void D3D11Backend::CopyByRegion(const Target& src_t, Target& dst_t, const CopyLi
 
 void D3D11Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
                         uint32_t dst_points, float src_kx, float src_ky) {
+    hold_.drew = true;
     PerfScope perf_copy{g_perf.copy};
     Target* src_t = FindTarget(src, false);
     if (cap_.file) {
@@ -1827,6 +1869,7 @@ void D3D11Backend::ResizeSwap() {
     CreateBackBufferView();
     bb_w_ = w;
     bb_h_ = h;
+    app::g_window_shape.store(float(w) / float(h), std::memory_order_relaxed);
 }
 
 void D3D11Backend::UploadGammaRamp() {
@@ -1847,19 +1890,12 @@ void D3D11Backend::UploadGammaRamp() {
 }
 
 void D3D11Backend::BlitFrame(Target& t) {
-    // 16:9 when the console reports a widescreen display, else 4:3
-    bool wide = app::Widescreen();
-    float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
-    float w = float(bb_w_);
-    float h = float(bb_h_);
-    float vw = std::min(w, h * aspect);
-    float vh = vw / aspect;
-    float uv[4] = {0, 0, 1, 1};
-    D3D11_VIEWPORT vp{(w - vw) / 2, (h - vh) / 2, vw, vh, 0, 1};
+    FramePlace at = PlaceFrame(float(bb_w_), float(bb_h_));
+    D3D11_VIEWPORT vp{at.x, at.y, at.w, at.h, 0, 1};
     D3D11_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetScissorRects(1, &scissor);
-    Blit(t.srv.Get(), uv, {.gamma = gamma_});
+    Blit(t.srv.Get(), at.uv, {.gamma = gamma_});
 }
 
 void D3D11Backend::RenderUi() {
@@ -1880,7 +1916,32 @@ void D3D11Backend::DrawFrame(Target* t) {
     bound_rt_ = bound_ds_ = nullptr;
     if (t) BlitFrame(*t);
     RenderUi();
+    if (g_screenshot.exchange(false)) SaveScreenshot();
     constants_held_ = false;
+}
+
+// gpu::g_screenshot: the back buffer as it is about to be shown
+void D3D11Backend::SaveScreenshot() {
+    ComPtr<ID3D11Texture2D> back;
+    std::vector<uint8_t> px;
+    if (!bb_w_ || !bb_h_ || FAILED(swap_->GetBuffer(0, IID_PPV_ARGS(&back))) || !ReadBack(back.Get(), bb_w_, bb_h_, px)) {
+        LOGW("d3d11: no picture of the window for a screenshot");
+        return;
+    }
+    SaveWindowPicture(px, bb_w_, bb_h_);
+}
+
+// gpu::SaveFrame: the frame about to be presented, filtered to the asked width, its rows cut out and made opaque
+void D3D11Backend::SaveFrame(const Surface& front, const FrameSave& save) {
+    Target* t = FindTarget(front, false);
+    FrameSaveSize size = SaveSize(save);
+    std::vector<uint8_t> px;
+    ComPtr<ID3D11Texture2D> down = t ? Shrink(t->srv.Get(), size.w, size.h, {.mul = t->range}) : nullptr;
+    if (!down || !ReadBack(down.Get(), size.w, size.h, px)) {
+        LOGW("d3d11: no picture of the frame for %s", save.path.filename().string().c_str());
+        return;
+    }
+    WriteFrameSave(save, px, "d3d11");
 }
 
 void D3D11Backend::ReleaseOldTextures() {
@@ -1916,9 +1977,20 @@ void D3D11Backend::Present(const Surface& front) {
     } else if (g_capture.exchange(false) && CaptureOn()) {
         StartCapture(cap_);
     }
+    if (auto save = TakeFrameSave()) SaveFrame(front, *save);
     ResizeSwap();
-    Target* t = EnsureTarget(front, false);
-    if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
+    // HoldFrame: the picture drawn last is shown until the title draws again
+    Target* t = nullptr;
+    if (hold_.Again(presents_)) {
+        for (auto& [key, target] : targets_)
+            if (!target.depth && target.data == hold_.shown) t = &target;
+    }
+    if (!t) {
+        t = EnsureTarget(front, false);
+        if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
+        hold_.shown = t ? t->data : 0;
+    }
+    hold_.drew = false;
     if (ramp_dirty_) UploadGammaRamp();
     DrawFrame(t);
     bool vsync = app::Get().vsync;
@@ -1941,6 +2013,16 @@ void D3D11Backend::Present(const Surface& front) {
 void D3D11Backend::ApplySettings() {
     if (texturedumper::Update()) pack_textures_.clear();
     float want = app::RenderScale(guest_h_);
+    // a new pack setting, new pictures from the title or a new output size: every texture lets go of its old copy and
+    // looks again before it draws
+    uint32_t dump_gen = texturedumper::Generation(), override_ver = texture_override::Version();
+    if (dump_gen != dump_gen_ || override_ver != override_ver_ || want != override_scale_) {
+        if (override_ver != override_ver_ || want != override_scale_) override_textures_.clear();
+        dump_gen_ = dump_gen;
+        override_ver_ = override_ver;
+        override_scale_ = want;
+        latch_gen_++;
+    }
     if (std::fabs(want - scale_) <= 1e-4f) return;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     targets_.clear();

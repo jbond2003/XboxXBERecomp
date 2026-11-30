@@ -312,6 +312,39 @@ void CaptureShaders(CaptureLog& cap, const State& s, const Assembled& a, const D
 // BGRA rows w x h as name.bmp
 void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t>& px, uint32_t w, uint32_t h);
 
+// The frame as the picture in a window (or a target) of w by h pixels: where it is shown, and the part of it shown as
+// its corner and size in fractions of the frame. 16:9 when the console reports a widescreen display, else 4:3; wider
+// when the title draws its frame for that (app::ShownShape); a band of the frame when the title shows only that
+// (app::FrameBandView)
+struct FramePlace {
+    float x, y, w, h;
+    float uv[4];
+};
+FramePlace PlaceFrame(float w, float h);
+
+// Backend::HoldFrame's bookkeeping: presents show the last picture drawn until the title draws again
+struct FrameHold {
+    bool drew = false;     // the frame had a draw, a clear or a copy
+    bool on = false, pending = false;
+    uint64_t from = 0;
+    uint32_t shown = 0;    // the guest frame buffer last presented
+    // at a present, before drew is cleared: the frame presented last (shown) is to be shown again
+    bool Again(uint64_t presents);
+};
+
+// w x h BGRA pixels, rows top down, as a 32 bit .bmp
+bool WriteBmpFile(const std::filesystem::path& path, uint32_t w, uint32_t h, const uint8_t* px);
+// gpu::g_screenshot: px, the w x h window's picture in BGRA, cut to the frame's picture (PlaceFrame's) and saved as a
+// PNG named by the time under screenshots\ beside the exe
+void SaveWindowPicture(const std::vector<uint8_t>& px, uint32_t w, uint32_t h);
+// gpu::SaveFrame: the size the frame is filtered to for it (a 4:3 picture as wide as asked), and px, the frame at that
+// size in BGRA, written with its rows cut out and made opaque; api names the backend in the log
+struct FrameSaveSize {
+    uint32_t w, h;
+};
+FrameSaveSize SaveSize(const FrameSave& save);
+void WriteFrameSave(const FrameSave& save, std::vector<uint8_t>& px, const char* api);
+
 // the output showing monitor mon, false when no adapter has it; Windows' SDR brightness there in nits
 bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc);
 float SdrWhiteNits(HMONITOR mon);
