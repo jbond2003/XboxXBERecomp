@@ -6,11 +6,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -698,7 +700,7 @@ private:
     // Draw, in call order, each callee right after its caller
     bool DepthCopy(const State& s);
     bool BindTargets(const State& s);
-    void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
+    void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh, bool late);
     bool BindStageTexturesAndTargets(const State& s, DrawTextures& stages);
     VkImageView BindTexture(const State& s, int stage, DrawTextures& stages);
     VkImageView BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, DrawTextures& stages);
@@ -712,7 +714,7 @@ private:
     void LatchPackImage(Tex& tx);
     void CreatePackTexture(Tex& r, const texturedumper::Image& img);
     void ReleasePackTextures();
-    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh);
+    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool late);
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
     VkPipeline EnsurePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
     VkPipeline CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
@@ -721,6 +723,11 @@ private:
     void WarmStart();
     void WarmRun();
     void WarmTake(bool end = false);
+    bool CanWait(const State& s, const Assembled& a, bool into_sun) const;
+    ID3DBlob* KnownShader(uint64_t hash, bool late, bool& waits);
+    ID3DBlob* DrawShader(std::string src, const char* profile, bool late, uint64_t& hash, bool& waits);
+    VkPipeline LatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
+    void ListPipeline(uint64_t h, const PsoKey& k);
     VkShaderModule EnsurePointShader(bool sprite);
     bool UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
                          GuestExtent size, DrawConstants& c, Bindings& b);
@@ -973,11 +980,32 @@ private:
     };
     struct Warmed {
         uint64_t h;  // the key's hash as pipelines_ has it, or a pass's record's
-        bool pass;
-        VkPipeline pipeline;
+        bool pass = false;
+        bool late = false;      // asked by a draw of this session (LatePipeline): none when it can't be made
+        uint32_t compiled = 0;  // and the shaders compiled for it
+        VkPipeline pipeline = VK_NULL_HANDLE;
         uint64_t vs, ps;
         ComPtr<ID3DBlob> vs_code, ps_code;
+        VkShaderModule vm = VK_NULL_HANDLE, pm = VK_NULL_HANDLE;  // with late: the modules made for it, handed over
     };
+    // The same threads then stay for what no session has made. A draw of the world that needs such a shader or
+    // pipeline (CanWait) asks them for it (LatePipeline) and is left out of the frames until a Present has taken what
+    // they made: the surface shows a few frames late, where the frame would have stopped for the compiler. What a
+    // draw asks comes before the lists' pipelines.
+    struct LateJob {
+        PsoKey k;
+        uint64_t h = 0;
+        ComPtr<ID3DBlob> vs_code, ps_code;   // the shaders there are
+        std::shared_ptr<LateShader> vs, ps;  // and those to compile
+        VkShaderModule gs = VK_NULL_HANDLE;  // points: the renderer's, there for the session
+    };
+    void MakeLate(LateJob& job);
+    std::unordered_map<uint64_t, std::shared_ptr<LateShader>> late_shaders_;  // by hash, until blobs_ has the shader
+    std::unordered_map<uint64_t, PsoKey> late_psos_;                          // asked of the threads, by the key's hash
+    std::deque<LateJob> late_jobs_;                                           // under warm_lock_
+    std::condition_variable late_wake_;
+    uint32_t late_compiled_ = 0;  // for the log: shaders compiled and pipelines made this way
+    uint32_t late_made_ = 0;
     std::vector<PsoKey> warm_keys_;
     std::vector<PassRecord> warm_passes_;
     VkShaderModule warm_gs_[2] = {};  // the points' geometry shaders, plain and sprite, when a key draws points
@@ -1118,8 +1146,13 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
 // another renderer may take the window next: the GPU finishes, the swap chain and the surface go
 VulkanBackend::~VulkanBackend() {
     if (started_) g_started--;
-    // (the threads that make the lists' pipelines use the device; what they made goes with the rest)
-    warm_stop_.store(true);
+    // (the threads that make the lists' pipelines, and what the draws ask, use the device; what they made goes with
+    // the rest)
+    {
+        std::lock_guard lock(warm_lock_);
+        warm_stop_.store(true);
+    }
+    late_wake_.notify_all();
     WarmTake(true);
     if (pso_list_) std::fclose(pso_list_);
     if (pass_list_) std::fclose(pass_list_);
@@ -1861,31 +1894,100 @@ void VulkanBackend::PushBindings(const Bindings& b) {
     vkCmdPushDescriptorSetKHR(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 4, w);
 }
 
-ID3DBlob* VulkanBackend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
+uint64_t ShaderHash(const std::string& src, const char* entry, const char* profile) {
     // one source can hold several entry points
     uint64_t profile_seed = Hash(profile, std::strlen(profile));
     uint64_t entry_seed = Hash(entry, std::strlen(entry), profile_seed);
-    hash = Hash(src.data(), src.size(), entry_seed);
+    return Hash(src.data(), src.size(), entry_seed);
+}
+
+// The shader's code, on whatever thread asks: as compiled before, in this session or an earlier one, or compiled now
+// and kept (`compiled` set). None when it does not compile.
+ComPtr<ID3DBlob> LateCode(LateShader& s, bool& compiled) {
+    std::lock_guard lock(s.lock);
+    if (s.tried) return s.code;
+    s.tried = true;
+    // the compile is what makes a new effect's first frame hitch
+    if (shader_cache::Load(s.hash, "spv", &s.code) && SpirvWhole(s.code.Get())) return s.code;
+    std::string errors;
+    s.code = CompileSpirv(s.src, s.entry, s.profile, errors);
+    if (!s.code) {
+        LOGE("vulkan: %s compile failed: %s", s.profile, errors.c_str());
+        LOGE("%s", s.src.c_str());
+        return nullptr;
+    }
+    compiled = true;
+    shader_cache::Save(s.hash, "spv", s.code.Get());
+    return s.code;
+}
+
+ID3DBlob* VulkanBackend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
+    hash = ShaderHash(src, entry, profile);
     auto it = blobs_.find(hash);
     if (it != blobs_.end()) return it->second.Get();
     PerfScope perf_compile{g_perf.compile};
-    // compiled before, in this session or an earlier one: the compile is what makes a new effect's first frame hitch
-    ComPtr<ID3DBlob> kept;
-    if (shader_cache::Load(hash, "spv", &kept) && SpirvWhole(kept.Get())) {
-        blobs_[hash] = kept;
-        return kept.Get();
+    // (left for the threads by an earlier draw: theirs is taken, or waited for, so one shader is compiled once)
+    auto late = late_shaders_.find(hash);
+    std::shared_ptr<LateShader> s = late != late_shaders_.end() ? late->second : std::make_shared<LateShader>();
+    if (late == late_shaders_.end()) {
+        s->hash = hash;
+        s->src = src;
+        s->entry = entry;
+        s->profile = profile;
+    } else {
+        late_shaders_.erase(late);
     }
-    g_perf.shaders++;
-    new_shaders_++;
-    std::string errors;
-    ComPtr<ID3DBlob> code = CompileSpirv(src, entry, profile, errors);
-    if (!code) {
-        LOGE("vulkan: %s compile failed: %s", profile, errors.c_str());
-        LOGE("%s", src.c_str());
+    bool compiled = false;
+    ComPtr<ID3DBlob> code = LateCode(*s, compiled);
+    if (compiled) {
+        g_perf.shaders++;
+        new_shaders_++;
     }
     blobs_[hash] = code;
-    if (code) shader_cache::Save(hash, "spv", code.Get());
     return code.Get();
+}
+
+// A draw's shader by a hash it has had before: its code; or none, with `waits` set, while the threads have it to
+// compile and the draw can wait (`late`). A draw that can't has it at once.
+ID3DBlob* VulkanBackend::KnownShader(uint64_t hash, bool late, bool& waits) {
+    auto it = blobs_.find(hash);
+    if (it != blobs_.end()) return it->second.Get();
+    auto slot = late_shaders_.find(hash);
+    if (slot == late_shaders_.end()) return nullptr;
+    if (late) {
+        waits = true;
+        return nullptr;
+    }
+    std::shared_ptr<LateShader> s = slot->second;
+    late_shaders_.erase(slot);
+    PerfScope perf_compile{g_perf.compile};
+    bool compiled = false;
+    ComPtr<ID3DBlob> code = LateCode(*s, compiled);
+    if (compiled) {
+        g_perf.shaders++;
+        new_shaders_++;
+    }
+    blobs_[hash] = code;
+    return code.Get();
+}
+
+// A draw's shader by its source, entry point main: Compile, but a draw that can wait (`late`) leaves a shader there is
+// no code of to the threads, with `waits` set.
+ID3DBlob* VulkanBackend::DrawShader(std::string src, const char* profile, bool late, uint64_t& hash, bool& waits) {
+    if (!late) return Compile(src, "main", profile, hash);
+    hash = ShaderHash(src, "main", profile);
+    auto it = blobs_.find(hash);
+    if (it != blobs_.end()) return it->second.Get();
+    std::shared_ptr<LateShader>& slot = late_shaders_[hash];
+    if (!slot) {
+        slot = std::make_shared<LateShader>();
+        slot->hash = hash;
+        slot->src = std::move(src);
+        slot->entry = "main";
+        slot->profile = profile;
+    }
+    waits = true;
+    return nullptr;
 }
 
 VkShaderModule VulkanBackend::EnsureModule(uint64_t hash, ID3DBlob* code) {
@@ -2461,16 +2563,17 @@ bool VulkanBackend::BindTargets(const State& s) {
 }
 
 // sets sh.vh and sh.vs_code, compiling the shader on a cache miss
-void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh) {
+// (or, for a draw that can wait, `late`, leaving it to the threads with sh.vs_late set)
+void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh, bool late) {
     auto vit = shader_src_.find(sh.vkey);
     if (vit != shader_src_.end()) {
-        sh.vs_code = blobs_[vit->second].Get();
         sh.vh = vit->second;
+        sh.vs_code = KnownShader(sh.vh, late, sh.vs_late);
         return;
     }
     std::string src = ReversedDepthHlsl(VertexHlsl(s, a, sh));
     if (sh.quad) src = QuadHlsl(std::move(src));
-    sh.vs_code = Compile(src, "main", "vs_6_0", sh.vh);
+    sh.vs_code = DrawShader(std::move(src), "vs_6_0", late, sh.vh, sh.vs_late);
     shader_src_[sh.vkey] = sh.vh;
 }
 
@@ -2750,15 +2853,16 @@ void VulkanBackend::ReleasePackTextures() {
 }
 
 // sets sh.ph and sh.ps_code, compiling the shader on a cache miss
-void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
+// (`late` as for the vertex shader, with sh.ps_late)
+void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool late) {
     // pixel shaders share the map with vertex shaders, the salt keeps their keys apart
     auto pit = shader_src_.find(sh.pkey ^ kPixelKeySalt);
     if (pit != shader_src_.end()) {
-        sh.ps_code = blobs_[pit->second].Get();
         sh.ph = pit->second;
+        sh.ps_code = KnownShader(sh.ph, late, sh.ps_late);
         return;
     }
-    sh.ps_code = Compile(PixelHlsl(pk), "main", "ps_6_0", sh.ph);
+    sh.ps_code = DrawShader(PixelHlsl(pk), "ps_6_0", late, sh.ph, sh.ps_late);
     shader_src_[sh.pkey ^ kPixelKeySalt] = sh.ph;
 }
 
@@ -2808,19 +2912,98 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob
     new_pipelines_++;
     VkPipeline p = CreatePipeline(k, vs, ps);
     pipelines_[h] = p;
-    // kept for the next session's start
-    if (p && pso_list_ && pso_listed_.size() < shader_cache::kListMax && pso_listed_.insert(h).second) {
-        const Sealed<PsoKey> sealed{k, Seal(k)};
-        std::fwrite(&sealed, sizeof(sealed), 1, pso_list_);
-        lists_dirty_ = true;
-    }
+    if (p) ListPipeline(h, k);
     return p;
+}
+
+// a draw's pipeline is kept in the list for the next session's start
+void VulkanBackend::ListPipeline(uint64_t h, const PsoKey& k) {
+    if (!pso_list_ || pso_listed_.size() >= shader_cache::kListMax || !pso_listed_.insert(h).second) return;
+    const Sealed<PsoKey> sealed{k, Seal(k)};
+    std::fwrite(&sealed, sizeof(sealed), 1, pso_list_);
+    lists_dirty_ = true;
+}
+
+// A draw that can be left out of some frames while other threads make its shaders and its pipeline: one of the world,
+// tested against a depth buffer, which the title draws again every frame. What is laid over the screen untested (a
+// menu, a loading picture, a copy into a texture) may be drawn once and looked at for long: it is made at once. So is
+// what goes into the shadow picture's depth, which a title may draw once and have kept (d3d::SunKeep).
+bool VulkanBackend::CanWait(const State& s, const Assembled& a, bool into_sun) const {
+    if (warm_threads_.empty() || !g_late_shaders.load(std::memory_order_relaxed)) return false;
+    return bound_ds_ && s.rs[kRsZEnable] && !into_sun && !a.pretransformed && !cap_.file;
+}
+
+// EnsurePipeline for a draw that can wait: the pipeline there is, or none while the threads make it, of the draw's
+// shaders (compiled ones, or the hashes' LateShaders). Asked once; a Present brings it (WarmTake).
+VkPipeline VulkanBackend::LatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps) {
+    uint64_t h = Hash(&k, sizeof(k));
+    auto it = pipelines_.find(h);
+    if (it != pipelines_.end()) return it->second;
+    if (late_psos_.count(h)) return VK_NULL_HANDLE;
+    LateJob job;
+    job.k = k;
+    job.h = h;
+    job.vs_code = vs;
+    job.ps_code = ps;
+    if (!vs) {
+        auto slot = late_shaders_.find(k.vs);
+        if (slot == late_shaders_.end()) return VK_NULL_HANDLE;
+        job.vs = slot->second;
+    }
+    if (!ps && k.ps) {  // (no hash: depth alone)
+        auto slot = late_shaders_.find(k.ps);
+        if (slot == late_shaders_.end()) return VK_NULL_HANDLE;
+        job.ps = slot->second;
+    }
+    if (k.topo == uint32_t(Topology::Points)) {
+        job.gs = EnsurePointShader(k.sprite != 0);
+        if (!job.gs) return VK_NULL_HANDLE;
+    }
+    late_psos_.emplace(h, k);
+    {
+        std::lock_guard lock(warm_lock_);
+        late_jobs_.push_back(std::move(job));
+    }
+    late_wake_.notify_one();
+    return VK_NULL_HANDLE;
+}
+
+// one of the threads: a draw's pipeline, its shaders compiled first where there are none, of modules of its own
+// (handed over with it: no thread uses another's)
+void VulkanBackend::MakeLate(LateJob& job) {
+    Warmed w;
+    w.late = true;
+    w.h = job.h;
+    w.vs = job.k.vs;
+    w.ps = job.k.ps;
+    bool compiled = false;
+    w.vs_code = job.vs ? LateCode(*job.vs, compiled) : job.vs_code;
+    w.compiled += compiled;
+    compiled = false;
+    if (job.k.ps) w.ps_code = job.ps ? LateCode(*job.ps, compiled) : job.ps_code;
+    w.compiled += compiled;
+    auto module = [this](ID3DBlob* code) {
+        VkShaderModule m = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = code->GetBufferSize();
+        ci.pCode = static_cast<const uint32_t*>(code->GetBufferPointer());
+        if (vkCreateShaderModule(device_, &ci, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+        return m;
+    };
+    if (w.vs_code && (!job.k.ps || w.ps_code)) {
+        w.vm = module(w.vs_code.Get());
+        if (job.k.ps) w.pm = module(w.ps_code.Get());
+        if (w.vm && (!job.k.ps || w.pm)) w.pipeline = MakePipeline(job.k, w.vm, w.pm, job.gs);
+        if (!w.pipeline) LOGE("vulkan: pipeline creation failed");
+    }
+    std::lock_guard lock(warm_lock_);
+    warm_done_.push_back(std::move(w));
 }
 
 // The lists of pipelines are read, and threads are started that make them. Read once, at the start: what this
 // session adds is for the next one.
 void VulkanBackend::WarmStart() {
-    if (pso_list_ || pass_list_ || warm_on_) return;
+    if (pso_list_ || pass_list_ || warm_on_ || !warm_threads_.empty()) return;
     std::vector<Sealed<PsoKey>> keys;
     std::vector<Sealed<PassRecord>> passes;
     pso_list_ = shader_cache::OpenList("vulkan_pipelines", kPipelineListMagic, keys);
@@ -2833,7 +3016,6 @@ void VulkanBackend::WarmStart() {
         if (s.seal == Seal(s.r) && pass_listed_.insert(Hash(&s.r, sizeof(s.r))).second) warm_passes_.push_back(s.r);
     }
     warm_count_ = uint32_t(warm_keys_.size() + warm_passes_.size());
-    if (!warm_count_) return;
     for (const PsoKey& k : warm_keys_) {
         if (k.topo == uint32_t(Topology::Points)) warm_gs_[k.sprite != 0] = EnsurePointShader(k.sprite != 0);
     }
@@ -2841,12 +3023,16 @@ void VulkanBackend::WarmStart() {
     uint32_t threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
     warm_running_.store(threads);
     warm_from_ = std::chrono::steady_clock::now();
-    warm_on_ = true;
-    LOGR("vulkan: %u pipelines from earlier sessions are being made ready on %u threads", warm_count_, threads);
+    warm_on_ = warm_count_ != 0;
+    if (warm_on_) {
+        LOGR("vulkan: %u pipelines from earlier sessions are being made ready on %u threads", warm_count_, threads);
+    }
+    // (with no list too: the threads stay for what the draws ask, LatePipeline)
     for (uint32_t i = 0; i < threads; i++) warm_threads_.emplace_back([this] { WarmRun(); });
 }
 
-// one of the threads: the next pipeline not yet taken, its shaders from the cache, made
+// one of the threads: what a draw asks first (MakeLate), else the lists' next pipeline not yet taken, its shaders from
+// the cache, made; and with the lists done, it waits for what the draws ask until the renderer goes
 void VulkanBackend::WarmRun() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     // a shader of the cache and its module: read and made once between the threads
@@ -2869,9 +3055,34 @@ void VulkanBackend::WarmRun() {
         if (!added && s.module) vkDestroyShaderModule(device_, s.module, nullptr);
         return it->second;
     };
-    while (!warm_stop_.load()) {
+    bool listing = true;  // counted in warm_running_
+    for (;;) {
+        LateJob job;
+        bool asked = false;
+        {
+            std::unique_lock lock(warm_lock_);
+            for (;;) {
+                if (warm_stop_.load()) break;
+                asked = !late_jobs_.empty();
+                if (asked) {
+                    job = std::move(late_jobs_.front());
+                    late_jobs_.pop_front();
+                }
+                if (asked || listing) break;
+                late_wake_.wait(lock);
+            }
+        }
+        if (warm_stop_.load()) break;
+        if (asked) {
+            MakeLate(job);
+            continue;
+        }
         uint32_t i = warm_next_.fetch_add(1);
-        if (i >= warm_count_) break;
+        if (i >= warm_count_) {
+            listing = false;
+            warm_running_.fetch_sub(1);
+            continue;
+        }
         Warmed w;
         w.pass = i >= warm_keys_.size();
         w.pipeline = VK_NULL_HANDLE;
@@ -2906,7 +3117,7 @@ void VulkanBackend::WarmRun() {
         std::lock_guard lock(warm_lock_);
         warm_done_.push_back(std::move(w));
     }
-    warm_running_.fetch_sub(1);
+    if (listing) warm_running_.fetch_sub(1);
 }
 
 // Present: what the threads have made since the last one becomes the draws' and the passes', unless one was made
@@ -2919,49 +3130,69 @@ void VulkanBackend::WarmTake(bool end) {
     }
     // what the lists did not have, every ten seconds or so of frames while there is any
     constexpr uint64_t kTellEvery = 600;
-    if ((new_shaders_ || new_pipelines_) && presents_ - new_told_ >= kTellEvery) {
-        LOGR("vulkan: %u shaders compiled and %u pipelines made during the frames (kept for the next start)",
-             new_shaders_, new_pipelines_);
-        new_shaders_ = new_pipelines_ = 0;
+    if ((new_shaders_ || new_pipelines_ || late_compiled_ || late_made_) && presents_ - new_told_ >= kTellEvery) {
+        LOGR("vulkan: %u shaders compiled and %u pipelines made during the frames, %u and %u on other threads (kept for "
+             "the next start)",
+             new_shaders_, new_pipelines_, late_compiled_, late_made_);
+        new_shaders_ = new_pipelines_ = late_compiled_ = late_made_ = 0;
         new_told_ = presents_;
     }
-    if (!warm_on_) return;
+    if (warm_threads_.empty()) return;
     if (end) {
         for (std::thread& t : warm_threads_) t.join();
     }
-    // (asked before the taking: threads that have ended have handed over all they made)
-    bool ended = warm_running_.load() == 0;
+    // (asked before the taking: threads done with the lists have handed over all they made of them)
+    bool ended = warm_on_ && warm_running_.load() == 0;
     std::vector<Warmed> done;
     {
         std::lock_guard lock(warm_lock_);
         done.swap(warm_done_);
     }
+    // a module the threads made becomes the draws', but where a draw made its own meanwhile
+    auto keep_module = [this](uint64_t hash, VkShaderModule m) {
+        if (!m) return;
+        VkShaderModule& have = modules_[hash];
+        if (!have) {
+            have = m;
+        } else if (have != m) {
+            vkDestroyShaderModule(device_, m, nullptr);
+        }
+    };
     for (Warmed& w : done) {
         VkPipeline& slot = w.pass ? warm_pass_[w.h] : pipelines_[w.h];
         if (slot) {
             vkDestroyPipeline(device_, w.pipeline, nullptr);  // (never bound)
         } else {
             slot = w.pipeline;
-            warm_made_++;
+            if (!w.late) warm_made_++;
+        }
+        if (w.late) {
+            // what a draw asked: a pipeline that can't be made, or a shader that does not compile, is kept as none, as
+            // a draw that made its own keeps it (and one may have, meanwhile, when it could not wait)
+            auto asked = late_psos_.find(w.h);
+            if (slot == w.pipeline && w.pipeline) {
+                late_made_++;
+                if (asked != late_psos_.end()) ListPipeline(w.h, asked->second);
+            }
+            if (asked != late_psos_.end()) late_psos_.erase(asked);
+            late_compiled_ += w.compiled;
+            keep_module(w.vs, w.vm);
+            keep_module(w.ps, w.pm);
         }
         blobs_.try_emplace(w.vs, w.vs_code);
-        if (w.ps) blobs_.try_emplace(w.ps, w.ps_code);
-    }
-    if (!ended) return;
-    if (!end) {
-        for (std::thread& t : warm_threads_) t.join();
-    }
-    warm_threads_.clear();
-    // the threads' modules become the draws', but where a draw made its own meanwhile
-    for (auto& [hash, s] : warm_shaders_) {
-        if (!s.module) continue;
-        VkShaderModule& have = modules_[hash];
-        if (!have) {
-            have = s.module;
-        } else if (have != s.module) {
-            vkDestroyShaderModule(device_, s.module, nullptr);
+        late_shaders_.erase(w.vs);
+        if (w.ps) {
+            blobs_.try_emplace(w.ps, w.ps_code);
+            late_shaders_.erase(w.ps);
         }
     }
+    if (end) {
+        warm_threads_.clear();
+        late_jobs_.clear();
+    }
+    if (!ended) return;
+    // the modules of the lists' shaders too
+    for (auto& [hash, s] : warm_shaders_) keep_module(hash, s.module);
     warm_shaders_.clear();
     warm_keys_ = {};
     warm_passes_ = {};
@@ -3281,7 +3512,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
-    EnsureVertexShader(s, a, sh);
+    // (what no session has compiled or made is left to other threads where the draw can wait for it: not drawn then)
+    bool late = CanWait(s, a, into_sun);
+    EnsureVertexShader(s, a, sh, late);
 
     // stage textures, then the pixel shader made for them
     DrawTextures stages{};
@@ -3291,19 +3524,19 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         pk = MakePixelKey(s, stages.info);
         pk.quad = sh.quad;
         sh.pkey = Hash(&pk, sizeof(pk));
-        EnsurePixelShader(pk, sh);
-        if (!sh.ps_code && !sun_failed_ && std::any_of(std::begin(pk.tex), std::end(pk.tex), [](const TexInfo& t) { return t.flags & kTexSun; })) {
+        EnsurePixelShader(pk, sh, late);
+        if (!sh.ps_code && !sh.ps_late && !sun_failed_ && std::any_of(std::begin(pk.tex), std::end(pk.tex), [](const TexInfo& t) { return t.flags & kTexSun; })) {
             sun_failed_ = true;  // from the next draw the picture's alpha, as before
             LOGE("vulkan: the shadow picture's depth test did not compile: its shadows are its silhouettes");
         }
     }
-    if (!sh.vs_code || (!sh.ps_code && !depth_only)) return;
+    if ((!sh.vs_code && !sh.vs_late) || (!sh.ps_code && !sh.ps_late && !depth_only)) return;
 
     // pipeline
     PsoKey k;
     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
     k.sprite = sh.sprite;
-    VkPipeline pipeline = EnsurePipeline(k, sh.vs_code, sh.ps_code);
+    VkPipeline pipeline = late ? LatePipeline(k, sh.vs_code, sh.ps_code) : EnsurePipeline(k, sh.vs_code, sh.ps_code);
     if (!pipeline) return;
     // a solid surface with a mirroring texture: drawn again after, with the last frame's picture mirrored in it
     bool mirror = stages.mirror && !k.blend && k.zen && k.has_rt && k.topo == uint32_t(Topology::Triangles) &&
@@ -3440,7 +3673,9 @@ void VulkanBackend::DrawMirror(const Assembled& a, const DrawShaders& sh, const 
     mk.wmask = k.wmask & kColour;
     mk.zwrite = 0;
     mk.zfunc = kLessEqual;
-    VkPipeline pipeline = EnsurePipeline(mk, sh.vs_code, mirror_ps_);
+    // (a draw of the world: the surface is mirrored from the frame its pipeline is there)
+    bool late = !warm_threads_.empty() && g_late_shaders.load(std::memory_order_relaxed) && !cap_.file;
+    VkPipeline pipeline = late ? LatePipeline(mk, sh.vs_code, mirror_ps_) : EnsurePipeline(mk, sh.vs_code, mirror_ps_);
     if (!pipeline) return;
     // (not read: the stand ins behind the views, the shader loads none of them)
     for (uint32_t i = 0; i < kStages; i++) {
