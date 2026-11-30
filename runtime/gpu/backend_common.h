@@ -10,12 +10,14 @@
 #include <windows.h>
 #include <d3dcommon.h>
 #include <dxgi1_6.h>
+#include <wrl/client.h>
 
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -162,6 +164,21 @@ struct DrawShaders {
     uint64_t ph = 0;
     ID3DBlob* vs_code = nullptr;
     ID3DBlob* ps_code = nullptr;
+    bool vs_late = false;  // no code yet: left for the threads (LateShader)
+    bool ps_late = false;
+};
+
+// A shader no session has compiled, of a draw that can wait for it (a backend's CanWait): its source, until one of
+// the threads has compiled it for a pipeline, or a draw that can't wait has. Whoever asks first does the work, under
+// `lock`, so it is done once.
+struct LateShader {
+    uint64_t hash = 0;  // Compile's, or ShaderHash
+    std::string src;
+    const char* entry = nullptr;
+    const char* profile = nullptr;
+    std::mutex lock;
+    bool tried = false;     // under lock
+    Microsoft::WRL::ComPtr<ID3DBlob> code;  // under lock: none once tried when it does not compile
 };
 
 // the render target's console size in pixels, or the depth buffer's without one
