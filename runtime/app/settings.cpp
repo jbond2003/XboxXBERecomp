@@ -55,6 +55,10 @@ void Load() {
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
+    s.hdr = t["hdr"].value_or(s.hdr);
+    s.hdr_peak = std::min(t["hdr_peak_nits"].value_or(s.hdr_peak), 10000u);
+    s.hdr_paper = std::min(t["hdr_paper_white_nits"].value_or(s.hdr_paper), 1000u);
+    s.hdr_black = std::min(t["hdr_black_level"].value_or(s.hdr_black), kHdrBlackLevels);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
@@ -79,6 +83,10 @@ toml::table Table() {
                   {"custom_textures", s.custom_textures},
                   {"dump_textures", s.dump_textures},
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
+                  {"hdr", s.hdr},
+                  {"hdr_peak_nits", int64_t(s.hdr_peak)},
+                  {"hdr_paper_white_nits", int64_t(s.hdr_paper)},
+                  {"hdr_black_level", int64_t(s.hdr_black)},
                   {"join_ip", s.join_ip}};
     for (const Option& o : kGame.options) {
         if (o.flag) t.insert(o.key, *o.flag);

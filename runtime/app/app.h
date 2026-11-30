@@ -30,6 +30,12 @@ struct Settings {
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
+    // HDR10 output, on a display Windows has HDR switched on for (on any other the picture is the SDR one as ever)
+    bool hdr = false;
+    uint32_t hdr_peak = 0;    // the display's brightest white in nits; 0 is what the display reports
+    uint32_t hdr_paper = 0;   // white of the menus, the HUD and the picture's SDR range in nits; 0 is Windows' own
+                              // "SDR content brightness"
+    uint32_t hdr_black = 10;  // shadows: 10 as they are, under it darker, over it lighter, 0 to 20
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
 };
 
@@ -105,6 +111,12 @@ inline bool FrameBandView(float width, float height, FrameView& out) {
     out.u = cut, out.v = top, out.uw = 1.0f - 2.0f * cut, out.vh = bottom - top;
     return true;
 }
+
+// HDR: what the renderer found, for a title's menu to tell. The window's display has Windows HDR on; the frame is
+// going out as HDR10; the peak the display reports and Windows' SDR content brightness, in nits (0 not known).
+inline std::atomic<bool> g_hdr_display{false}, g_hdr_out{false};
+inline std::atomic<float> g_hdr_display_peak{0.0f}, g_hdr_sdr_white{0.0f};
+inline constexpr uint32_t kHdrBlackLevels = 20;  // Settings::hdr_black's most
 
 std::filesystem::path ExeDir();
 // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc
