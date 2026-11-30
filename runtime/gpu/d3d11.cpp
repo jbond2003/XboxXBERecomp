@@ -265,6 +265,7 @@ struct ShaderRecord {
     uint32_t pad;
 };
 constexpr uint32_t kListVertex = 0, kListPixel = 1;
+constexpr uint32_t kCodeOnly = 2;  // not a list's: a shader asked of the threads for its bytecode alone
 constexpr uint32_t kShaderListMagic = 0x31314853;  // "SH11"
 
 // a draw's shaders, the geometry shader that draws points, and the input layout, null when one failed
@@ -386,6 +387,7 @@ private:
     ID3D11PixelShader* PixelShader(uint64_t hash, ID3DBlob* code);
     void ListShader(uint64_t hash, uint32_t stage);
     void WarmStart();
+    void AskPassShaders();
     void WarmRun();
     void WarmTake();
     bool CanWait(const State& s, const Assembled& a, bool into_sun) const;
@@ -1046,11 +1048,12 @@ ID3DBlob* D3D11Backend::DrawShader(std::string src, const char* profile, uint32_
 
 // A draw that can be left out of some frames while other threads make its shaders: one of the world, tested against
 // a depth buffer, which the title draws again every frame. What is laid over the screen untested (a menu, a loading
-// picture, a copy into a texture) may be drawn once and looked at for long: it is made at once. So is what goes into
-// the shadow picture's depth, which a title may draw once and have kept (d3d::SunKeep).
+// picture, a copy into a texture) may be drawn once and looked at for long: it is made at once. What goes into the
+// shadow picture's depth can wait too: a part of it that a title has kept between frames (d3d::SunKeep) lacks what
+// was left out until the title draws that part again, so one that keeps a part is to draw it again from time to time.
 bool D3D11Backend::CanWait(const State& s, const Assembled& a, bool into_sun) const {
     if (warm_threads_.empty() || !g_late_shaders.load(std::memory_order_relaxed)) return false;
-    return bound_ds_ && s.rs[kRsZEnable] && !into_sun && !a.pretransformed && !cap_.file;
+    return bound_ds_ && (s.rs[kRsZEnable] || into_sun) && !a.pretransformed && !cap_.file;
 }
 
 // one of the threads: a draw's shader, compiled where there is no code of it, and its object
@@ -1065,7 +1068,7 @@ void D3D11Backend::MakeLate(LateJob& job) {
         size_t size = w.code->GetBufferSize();
         if (job.stage == kListVertex) {
             dev_->CreateVertexShader(code, size, nullptr, &w.vs);
-        } else {
+        } else if (job.stage == kListPixel) {
             dev_->CreatePixelShader(code, size, nullptr, &w.ps);
         }
     }
@@ -1121,8 +1124,55 @@ void D3D11Backend::WarmStart() {
     if (warm_on_) {
         LOGR("d3d11: %u shaders from earlier sessions are being made ready on %u threads", warm_count_, threads);
     }
+    AskPassShaders();
     // (with no list too: the threads stay for what the draws ask, DrawShader)
     for (uint32_t i = 0; i < threads; i++) warm_threads_.emplace_back([this] { WarmRun(); });
+}
+
+// SMAA's three passes: the preset, the reference shader, the passes' entry points
+const std::string& SmaaHlsl() {
+    static const std::string hlsl = std::string(kSmaaConfig) + kSmaaHlsl + kSmaaPasses;
+    return hlsl;
+}
+
+// The shaders of the passes and of what else is made from fixed source, every one a setting or a scene can bring in:
+// asked of the threads before they start. Where no session has compiled one (the first on a PC, or a build with new
+// ones) it is compiled then, and not in the frame that first uses it: the first aim with depth of field, the first
+// water. Compile takes it from them, or waits for the one being compiled.
+void D3D11Backend::AskPassShaders() {
+    struct Source {
+        std::string hlsl;
+        const char* entry;
+        uint32_t stage;
+    };
+    constexpr uint32_t vs = kListVertex, ps = kListPixel;
+    const std::string depth = kDepthHlsl, depth_ms = std::string("#define MS\n") + kDepthHlsl;
+    const Source sources[] = {
+        {kBlitHlsl, "vs", vs}, {kBlitHlsl, "psmain", ps},
+        {depth, "vs", vs}, {depth, "psmain", ps}, {depth_ms, "vs", vs}, {depth_ms, "psmain", ps},
+        {kRectClearHlsl, "vs", vs}, {kRectClearHlsl, "ps", ps},
+        {kAoHlsl, "vs", vs}, {kAoHlsl, "occlusion", ps}, {kAoHlsl, "gtao", ps},
+        {kAoHlsl, "occlusion_blur", ps}, {kAoHlsl, "occlusion_apply", ps},
+        {AoHlsl(true), "vs", vs}, {AoHlsl(true), "occlusion_apply_sun", ps},
+        {kGunBlurHlsl, "vs", vs}, {kGunBlurHlsl, "gun_blur", ps}, {kDofHlsl, "vs", vs}, {kDofHlsl, "dof", ps},
+        {SmaaHlsl(), "vs_edges", vs}, {SmaaHlsl(), "smaa_edges", ps}, {SmaaHlsl(), "vs_weights", vs},
+        {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
+        {kHdrHlsl, "vs", vs}, {kHdrHlsl, "hdr_mix", ps}, {kHdrHlsl, "hdr10", ps},
+        {MirrorHlsl(), "main", ps}, {PointHlsl(), "main", kCodeOnly}, {SpriteHlsl(), "main", kCodeOnly},
+    };
+    std::lock_guard lock(warm_lock_);
+    for (const Source& s : sources) {
+        const char* profile = s.stage == kListVertex ? "vs_5_0" : s.stage == kListPixel ? "ps_5_0" : "gs_5_0";
+        uint64_t hash = ShaderHash(s.hlsl, s.entry, profile);
+        if (blobs_.count(hash) || late_shaders_.count(hash)) continue;
+        auto slot = std::make_shared<LateShader>();
+        slot->hash = hash;
+        slot->src = s.hlsl;
+        slot->entry = s.entry;
+        slot->profile = profile;
+        late_shaders_[hash] = slot;
+        late_jobs_.push_back({slot, s.stage});
+    }
 }
 
 // one of the threads: what a draw asks first (MakeLate), else the list's next shader not yet taken, its bytecode from
@@ -1206,7 +1256,7 @@ void D3D11Backend::WarmTake() {
             ComPtr<ID3D11VertexShader>& v = vs_[w.hash];
             made = !v && w.vs;
             if (made) v = w.vs;
-        } else {
+        } else if (w.stage == kListPixel) {
             ComPtr<ID3D11PixelShader>& f = ps_[w.hash];
             made = !f && w.ps;
             if (made) f = w.ps;
@@ -3160,8 +3210,7 @@ ID3D11ShaderResourceView* D3D11Backend::PrepareShownFrame(Target& t) {
 
 // SMAA's blend of src, null when it can't run
 ID3D11ShaderResourceView* D3D11Backend::Smaa(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
-    static const std::string hlsl = std::string(kSmaaConfig) + kSmaaHlsl + kSmaaPasses;
-    if (EnsureSmaaTextures(fmt, w, h) && DrawSmaaPasses(src, w, h, hlsl.c_str())) return smaa_[2].srv.Get();
+    if (EnsureSmaaTextures(fmt, w, h) && DrawSmaaPasses(src, w, h, SmaaHlsl().c_str())) return smaa_[2].srv.Get();
     static bool told = false;  // report level: a release log drops LOG_FIRST's lines
     if (!told) LOGR("d3d11: SMAA is on but could not run: the frame is shown without it");
     told = true;
