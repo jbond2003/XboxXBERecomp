@@ -1374,6 +1374,7 @@ bool D3D12Backend::CreateSwapChain(HWND hwnd) {
     GetClientRect(hwnd, &rc);
     bb_w_ = std::max<LONG>(rc.right - rc.left, 1);
     bb_h_ = std::max<LONG>(rc.bottom - rc.top, 1);
+    app::g_window_shape.store(float(bb_w_) / float(bb_h_), std::memory_order_relaxed);
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Width = bb_w_;
     sd.Height = bb_h_;
@@ -4170,8 +4171,8 @@ void D3D12Backend::DepthOfField(const State& s, float amount) {
     Transition(rt->res.Get(), rt->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     ID3D12Resource* const src[3] = {colour, nullptr, nullptr};
     const DXGI_FORMAT fmt[3] = {rt->fmt, rt->fmt, rt->fmt};
-    // the frame is shown as a 16:9 or a 4:3 picture whatever the target's own shape
-    float aspect = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    // the frame is shown as a picture of this shape whatever the target's own
+    float aspect = app::ShownShape();
     const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, aspect, kSharp, kWhole};
     Pass(kDofHlsl, "vs", "dof", rt->fmt, Cpu(rtv_heap_.Get(), rt->view, rtv_inc_), rt->w, rt->h, src, fmt, p, -1, Ms(*rt));
     rt->drawn = true;
@@ -4441,6 +4442,7 @@ void D3D12Backend::ResizeSwap() {
     CreateBackBufferViews();
     bb_w_ = w;
     bb_h_ = h;
+    if (w && h) app::g_window_shape.store(float(w) / float(h), std::memory_order_relaxed);
 }
 
 void D3D12Backend::FinishCapture(const Surface& front) {
@@ -4500,9 +4502,8 @@ void D3D12Backend::UploadGammaRamp() {
 }
 
 void D3D12Backend::BlitFrame(Target& t, ID3D12Resource* shown) {
-    // 16:9 when the console reports a widescreen display, else 4:3
-    bool wide = app::Widescreen();
-    float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
+    // 16:9 when the console reports a widescreen display, else 4:3; wider when the title draws its frame for that
+    float aspect = app::ShownShape();
     float w = float(bb_w_);
     float h = float(bb_h_);
     float vw = std::min(w, h * aspect);

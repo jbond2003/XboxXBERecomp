@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -46,6 +47,14 @@ Mode Output();
 float RenderScale(uint32_t guest_height);
 // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
 bool Widescreen();
+// The shape (width over height) of the picture the frame is shown as: 16:9 on a widescreen output, 4:3 on another.
+// A title that draws its frame for a wider window asks for that shape (g_frame_shape, 0 for none), and the frame then
+// fills such a window from side to side. The window's own shape is here for it to read, 0 until there is one.
+inline std::atomic<float> g_window_shape{0.0f}, g_frame_shape{0.0f};
+inline float ShownShape() {
+    if (!Widescreen()) return 4.0f / 3.0f;
+    return std::max(16.0f / 9.0f, g_frame_shape.load(std::memory_order_relaxed));
+}
 // The part of the frame that is shown: a title whose menus sit in a band of the frame, with black above and below,
 // shows only the band. top and bottom are fractions of the frame's height (0 and 1: all of it, as ever). The band
 // keeps its shape (the frame is a 4:3 picture): on a window less wide than the band, up to `side` of the frame's
