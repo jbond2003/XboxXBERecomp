@@ -398,6 +398,7 @@ struct Target : TargetBase {
     // img.writes when ms last matched it, and BeginTargets draws img into ms again when it has moved on
     Image ms;
     uint32_t ms_seen = 0;
+    bool boosted = false;  // made larger than the render scale makes it (g_boost)
 };
 
 struct Tex {
@@ -885,6 +886,7 @@ private:
     float scale_ = 1.0f;
     uint32_t msaa_ = 1;      // samples in use
     uint32_t msaa_set_ = 0;  // the setting they came from
+    float boost_set_ = 1;    // g_boost as the targets were made with it
 
     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
     struct Late {
@@ -960,6 +962,9 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     scale_ = app::RenderScale(guest_h_);
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);
+    boost_set_ = g_boost.load(std::memory_order_relaxed);
+    // the shadow picture's depth (d3d::SunShadows) is Direct3D 12's so far: the title keeps to the picture's alpha
+    g_sun_depth_ok.store(false, std::memory_order_relaxed);
     texturedumper::Update();
     LOGR("vulkan: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     started_ = true;
@@ -1959,8 +1964,19 @@ void VulkanBackend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator
 
 // the host image of a new target at render scale, cleared as a new Direct3D target starts
 bool VulkanBackend::CreateTargetResource(Target& t) {
-    t.w = std::max(1u, uint32_t(std::lround(t.gw * scale_)));
-    t.h = std::max(1u, uint32_t(std::lround(t.gh * scale_)));
+    float sc = scale_;
+    // the title's shadow picture and its depth, made larger (g_boost)
+    if (boost_set_ > 1 && t.gw == t.gh && t.gw == g_boost_size.load(std::memory_order_relaxed)) {
+        float most = float(std::min<uint32_t>(props_.limits.maxImageDimension2D, 8192));
+        float boosted = std::min(sc * boost_set_, most / float(t.gw));
+        if (boosted > sc) {
+            sc = boosted;
+            t.boosted = true;
+            if (!t.depth) LOGR("vulkan: the %ux%u target is made %.0f pixels wide", t.gw, t.gh, t.gw * sc);
+        }
+    }
+    t.w = std::max(1u, uint32_t(std::lround(t.gw * sc)));
+    t.h = std::max(1u, uint32_t(std::lround(t.gh * sc)));
     ImageDesc d{t.depth ? kDepthVk : Vk(t.fmt), t.w, t.h, t.depth ? kDepthUsage : kColorUsage};
     if (!CreateImage(d, t.img)) return false;
     ClearWhole(t.img, t.depth);
@@ -2225,17 +2241,22 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     if (&t == draw_ds_) return VK_NULL_HANDLE;
     bool feedback = &t == draw_rt_;
     stages.rt[stage] = true;
+    stages.smooth[stage] = t.boosted;
     info.flags |= kTexTarget;
+    if (t.boosted && !t.depth) info.flags |= kTexCrisp;
     if (!t.depth && LatchCpuWrite(t)) {
         Surface su;
         su.header = s.textures[size_t(stage)];
         UploadTarget(t, su);
     }
     info.kind = kTex2D;
-    // a pass shrinking it averages each tap over a console texel, else upscaled taps skip texels and ghost
+    // a pass shrinking it averages each tap over a console texel, else upscaled taps skip texels and ghost. Shrinking:
+    // the target read holds more texels than the one drawn to. One only taller or wider is a picture laid on the
+    // scene (a 512x512 shadow picture drawn over a 640x480 frame was boxed into a blur, at many taps a pixel).
     Target* rt = FindTarget(s.rt, false);
     float k = float(t.w) / (t.gw * stages.k[stage]);
-    if (!t.depth && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) {
+    bool shrinks = rt && (t.gw > rt->gw || t.gh > rt->gh) && uint64_t(t.gw) * t.gh > uint64_t(rt->gw) * rt->gh;
+    if (!t.depth && k > kUpscaledMin && rt != &t && shrinks) {
         stages.wide[stage] = k;
         info.flags |= kTexWide;
     }
@@ -2646,6 +2667,7 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
     sd.min = lin(min) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sd.mag = lin(mag) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sd.mip = mip == kTexfLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    if (stages.smooth[i]) sd.min = sd.mag = VK_FILTER_LINEAR;
     bool anisotropic = min == kTexfAnisotropic || mag == kTexfAnisotropic;
     uint32_t an = anisotropic ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
     // forced only where the title filters across mip levels and the texture has them
@@ -3821,9 +3843,11 @@ void VulkanBackend::ApplySettings() {
         latch_gen_++;
     }
     uint32_t msaa = app::Get().msaa;
-    if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_set_) return;
+    float boost = g_boost.load(std::memory_order_relaxed);
+    if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_set_ && boost == boost_set_) return;
     ReleaseTargets();
     scale_ = want;
+    boost_set_ = boost;
     if (msaa != msaa_set_) {
         msaa_set_ = msaa;
         msaa_ = Samples(msaa_set_);

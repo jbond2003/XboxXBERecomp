@@ -167,6 +167,7 @@ struct Target : TargetBase {
     ComPtr<ID3D11ShaderResourceView> ms_srv;
     uint32_t samples = 1;
     bool stale = false;
+    bool boosted = false;  // made larger than the render scale makes it (g_boost)
 };
 
 // what a write to the target draws into, marked written
@@ -506,6 +507,7 @@ private:
     float scale_ = 1.0f;
     uint32_t msaa_ = 1;      // samples in use
     uint32_t msaa_set_ = 0;  // the setting they came from
+    float boost_set_ = 1;    // g_boost as the targets were made with it
 
     // SMAA (app::Settings::smaa): its edges, its blend weights and the blended frame, and its two lookups
     PassTexture smaa_[kSmaaTargets];
@@ -608,6 +610,9 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     scale_ = app::RenderScale(guest_h_);
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);
+    boost_set_ = g_boost.load(std::memory_order_relaxed);
+    // the shadow picture's depth (d3d::SunShadows) is Direct3D 12's so far: the title keeps to the picture's alpha
+    g_sun_depth_ok.store(false, std::memory_order_relaxed);
     texturedumper::Update();
     LOGI("d3d11: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     return true;
@@ -982,8 +987,19 @@ Target* D3D11Backend::EnsureTarget(const Surface& s, bool depth) {
 
 // the host texture of a new target, at render scale
 bool D3D11Backend::CreateTargetResource(Target& t) {
-    t.w = std::max(1u, uint32_t(std::lround(t.gw * scale_)));
-    t.h = std::max(1u, uint32_t(std::lround(t.gh * scale_)));
+    float sc = scale_;
+    // the title's shadow picture and its depth, made larger (g_boost)
+    if (boost_set_ > 1 && t.gw == t.gh && t.gw == g_boost_size.load(std::memory_order_relaxed)) {
+        constexpr float kMost = 8192.0f;
+        float boosted = std::min(sc * boost_set_, kMost / float(t.gw));
+        if (boosted > sc) {
+            sc = boosted;
+            t.boosted = true;
+            if (!t.depth) LOGR("d3d11: the %ux%u target is made %.0f pixels wide", t.gw, t.gh, t.gw * sc);
+        }
+    }
+    t.w = std::max(1u, uint32_t(std::lround(t.gw * sc)));
+    t.h = std::max(1u, uint32_t(std::lround(t.gh * sc)));
     D3D11_TEXTURE2D_DESC td = Texture2DDesc(t.depth ? kDepthTypeless : t.fmt, t.w, t.h);
     td.BindFlags |= t.depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET;
     if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.res))) return false;
@@ -1257,17 +1273,22 @@ ID3D11ShaderResourceView* D3D11Backend::BindTargetTexture(const State& s, int st
     if (&t == draw_ds_) return nullptr;
     bool feedback = &t == draw_rt_;
     stages.rt[stage] = true;
+    stages.smooth[stage] = t.boosted;
     info.flags |= kTexTarget;
+    if (t.boosted && !t.depth) info.flags |= kTexCrisp;
     if (!t.depth && LatchCpuWrite(t)) {
         Surface su;
         su.header = s.textures[size_t(stage)];
         UploadTarget(t, su);
     }
     info.kind = kTex2D;
-    // a pass shrinking it averages each tap over a console texel, else upscaled taps skip texels and ghost
+    // a pass shrinking it averages each tap over a console texel, else upscaled taps skip texels and ghost. Shrinking:
+    // the target read holds more texels than the one drawn to. One only taller or wider is a picture laid on the
+    // scene (a 512x512 shadow picture drawn over a 640x480 frame was boxed into a blur, at many taps a pixel).
     Target* rt = FindTarget(s.rt, false);
     float k = float(t.w) / (t.gw * stages.k[stage]);
-    if (!t.depth && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) {
+    bool shrinks = rt && (t.gw > rt->gw || t.gh > rt->gh) && uint64_t(t.gw) * t.gh > uint64_t(rt->gw) * rt->gh;
+    if (!t.depth && k > kUpscaledMin && rt != &t && shrinks) {
         stages.wide[stage] = k;
         info.flags |= kTexWide;
     }
@@ -1646,6 +1667,7 @@ D3D11_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
     D3D11_FILTER_TYPE fmin = lin(min) ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
     D3D11_FILTER_TYPE fmag = lin(mag) ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
     D3D11_FILTER_TYPE fmip = mip == kTexfLinear ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
+    if (stages.smooth[i]) fmin = fmag = D3D11_FILTER_TYPE_LINEAR;
     sd.Filter = D3D11_FILTER(fmin << 4 | fmag << 2 | fmip);
     bool anisotropic = min == kTexfAnisotropic || mag == kTexfAnisotropic;
     uint32_t an = anisotropic ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
@@ -2647,10 +2669,12 @@ void D3D11Backend::ApplySettings() {
         latch_gen_++;
     }
     uint32_t msaa = app::Get().msaa;
-    if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_set_) return;
+    float boost = g_boost.load(std::memory_order_relaxed);
+    if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_set_ && boost == boost_set_) return;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     targets_.clear();
     scale_ = want;
+    boost_set_ = boost;
     if (msaa != msaa_set_) {
         msaa_set_ = msaa;
         msaa_ = Samples(msaa_set_);
