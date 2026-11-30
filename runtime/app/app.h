@@ -18,6 +18,14 @@ namespace app {
 enum class DisplayMode : uint32_t { Fullscreen, Borderless, Windowed };
 inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
 
+// what draws the frame
+enum class Renderer : uint32_t { D3D11, D3D12, Vulkan };
+inline const char* RendererName(Renderer r) {
+    if (r == Renderer::D3D11) return "Direct3D 11";
+    return r == Renderer::Vulkan ? "Vulkan" : "Direct3D 12";
+}
+Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
+
 struct Settings {
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
@@ -27,9 +35,13 @@ struct Settings {
     uint32_t aniso = 0;              // 0 as the game asks
     uint32_t msaa = 0;               // samples a pixel of the scene: 0 off, 2, 4 or 8
     bool smaa = false;               // SMAA over the finished frame
+    Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
+    // audio::kOutputAuto (0), Stereo, Surround or Mono. Stereo unless asked: the mix this port has always played;
+    // automatic would switch a PC with 5.1 speakers to the console's surround mix
+    uint32_t audio_output = 1;
     // HDR10 output, on a display Windows has HDR switched on for (on any other the picture is the SDR one as ever)
     bool hdr = false;
     uint32_t hdr_peak = 0;    // the display's brightest white in nits; 0 is what the display reports
@@ -172,6 +184,8 @@ struct GameInfo {
     void (*ui)(double fps);        // each frame inside the ImGui frame, UiLock held
     void (*pad)(int port, input::Pad& pad);  // a polled pad before the game gets it
     void (*rumble)(int port, uint16_t& left, uint16_t& right);
+    // xbe file name, SHA-1: other releases the executable runs, each from its own [xbe] named config
+    std::vector<std::pair<const char*, const char*>> releases;
 };
 extern const GameInfo kGame;
 

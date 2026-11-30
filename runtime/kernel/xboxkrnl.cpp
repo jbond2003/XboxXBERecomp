@@ -1022,11 +1022,12 @@ static uint32_t DosError(uint32_t status) {
 
 KERNEL_EXPORT(301, RtlNtStatusToDosError, 1) { return DosError(a[0]); }
 
-// (completion routine, io status block, reserved): the APC XAPI's ReadFileEx and WriteFileEx queue; calls
-// routine(error, bytes, overlapped), the OVERLAPPED starting with the io status block
+// (completion routine, iosb, reserved): the APC of XAPI's ReadFileEx / WriteFileEx. The iosb is the OVERLAPPED's
+// first field, and as on Windows a failed transfer reports no bytes.
 KERNEL_EXPORT(232, NtUserIoApcDispatcher, 3) {
-    uint32_t routine = a[0], iosb = a[1];
-    if (routine) CallGuest(ctx, routine, {DosError(R32(iosb)), R32(iosb + 4), iosb});
+    uint32_t status = R32(a[1]);
+    bool failed = status >= 0xC0000000;  // NT_ERROR
+    if (a[0]) CallGuest(ctx, a[0], {failed ? DosError(status) : 0, failed ? 0 : R32(a[1] + 4), a[1]});
     return 0;
 }
 

@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "app/app.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "core/profiler.h"
@@ -55,7 +56,7 @@ enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, F
 struct Cmd {
     Op op;
     uint32_t a = 0, b = 0, c = 0, d = 0;
-    float f = 0;
+    float f = 0, g = 0;
     uint32_t data = 0, size = 0;  // bytes in Batch::bytes
     int32_t vs = -1, ps = -1;     // index in Batch::vs / ps: the shader changed
     Surface s1, s2;
@@ -106,7 +107,9 @@ uint64_t Ns(Clock::time_point t) { return uint64_t(std::chrono::duration_cast<st
 
 class Threaded final : public Backend {
 public:
-    explicit Threaded(std::unique_ptr<Backend> inner) : inner_(std::move(inner)), ranges_(StateRanges()) {
+    // live: inner follows the renderer setting and falls back to the others; renderer: the one inner is
+    Threaded(std::unique_ptr<Backend> inner, bool live, app::Renderer renderer)
+        : inner_(std::move(inner)), live_(live), renderer_(renderer), ranges_(StateRanges()) {
         ring_ = mem::AllocSystem(kHeaderRing, 64);
         cur_ = NewBatch();
         std::thread([this] { Run(); }).detach();
@@ -122,7 +125,14 @@ public:
         if (!done_cv_.wait_for(lock, std::chrono::milliseconds(500), [&] { return exited_; })) (void)inner_.release();
     }
 
-    bool Init(uint32_t width, uint32_t height) override { return inner_->Init(width, height); }
+    bool Init(uint32_t width, uint32_t height) override {
+        width_ = width;
+        height_ = height;
+        if (inner_->Init(width, height)) return true;
+        if (!live_) return false;
+        LOGE("Renderer: %s could not be started", app::RendererName(renderer_));
+        return StartOther(renderer_);
+    }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         auto t = PerfStart();
@@ -177,10 +187,13 @@ public:
     }
 
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
-    void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points) override {
+    void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
+              float src_kx, float src_ky) override {
         auto t = PerfStart();
         Cmd c{Op::Copy};
         c.a = count;
+        c.f = src_kx;
+        c.g = src_ky;
         c.b = count && src_rects ? Scratch(kernel::HostPtr(src_rects), count * 16) : 0;
         c.c = count && dst_points ? Scratch(kernel::HostPtr(dst_points), count * 8) : 0;
         c.s1 = src;
@@ -222,6 +235,12 @@ public:
         }
         presents_++;
         last_present_ = id;
+        if (!live_) return;
+        if (inner_->Lost()) {
+            Recover();
+        } else if (Renderer(app::Get().renderer) != renderer_) {
+            SwapRenderer();
+        }
     }
 
     void Sync(uint32_t data, uint32_t) override { ReadBack(data, false); }
@@ -243,6 +262,7 @@ public:
     }
 
     void SetGamma(const uint8_t* ramp) override {
+        ramp_.assign(ramp, ramp + 768);
         Cmd c{Op::Gamma};
         c.data = Put(ramp, 768);
         cur_->cmds.push_back(c);
@@ -275,6 +295,66 @@ public:
     }
 
 private:
+    // on the title's thread with the render thread idle: the title's own calls to inner_ (DeliverLate, WaitGpuFrame)
+    // are on this thread too
+    void SwapRenderer() {
+        app::Renderer want = Renderer(app::Get().renderer);
+        app::Renderer was = renderer_;
+        Wait(Submit(), WaitFor::Flush, nullptr);
+        LOGR("Renderer: %s to %s", app::RendererName(was), app::RendererName(want));
+        inner_.reset();
+        inner_ = CreateRenderer(want);
+        if (!inner_->Init(width_, height_)) {
+            LOGE("Renderer: %s could not be started, back to %s", app::RendererName(want), app::RendererName(was));
+            inner_.reset();
+            inner_ = CreateRenderer(was);
+            if (!inner_->Init(width_, height_)) LOGE("Renderer: %s could not be started again", app::RendererName(was));
+            want = was;
+            app::Get().renderer = was;
+            app::Save();
+        }
+        renderer_ = want;
+        Restarted();
+    }
+
+    // the first renderer in order that starts, skip aside, and none an extension rules out; the settings keep it
+    bool StartOther(app::Renderer skip) {
+        for (app::Renderer r : {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan}) {
+            if (r == skip || Renderer(r) != r) continue;
+            inner_.reset();
+            inner_ = CreateRenderer(r);
+            if (!inner_->Init(width_, height_)) {
+                LOGE("Renderer: %s could not be started", app::RendererName(r));
+                continue;
+            }
+            LOGR("Renderer: %s in place of %s", app::RendererName(r), app::RendererName(skip));
+            renderer_ = r;
+            app::Get().renderer = r;
+            app::Save();
+            return true;
+        }
+        return false;
+    }
+
+    // the same renderer again only when none of the others starts
+    void Recover() {
+        app::Renderer lost = renderer_;
+        LOGE("Renderer: %s lost the GPU", app::RendererName(lost));
+        Wait(Submit(), WaitFor::Flush, nullptr);
+        if (!StartOther(lost)) {
+            inner_.reset();
+            inner_ = CreateRenderer(lost);
+            if (!inner_->Init(width_, height_)) LOGE("Renderer: %s could not be started again", app::RendererName(lost));
+        }
+        Restarted();
+    }
+
+    // the new renderer starts without the old one's targets: nothing it holds is newer than guest memory
+    void Restarted() {
+        if (!ramp_.empty()) inner_->SetGamma(ramp_.data());
+        written_.clear();
+    }
+
     Batch* NewBatch() {
         Batch* b;
         {
@@ -593,7 +673,7 @@ private:
             }
             case Op::Draw: inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr); break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
-            case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c); break;
+            case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c, c.f, c.g); break;
             case Op::Present: inner_->Present(c.s1); break;
             case Op::Hold: inner_->HoldFrame(); break;
             case Op::Sync: inner_->Sync(c.a, 0); break;
@@ -606,6 +686,9 @@ private:
     }
 
     std::unique_ptr<Backend> inner_;
+    bool live_;
+    app::Renderer renderer_;
+    uint32_t width_ = 0, height_ = 0;  // the guest size Init had, for a renderer swapped in
     std::vector<Range> ranges_;
 
     // the title's thread
@@ -615,6 +698,7 @@ private:
         uint8_t bytes[kHeaderBytes];
     };
     std::unordered_map<uint32_t, HeaderCopy> headers_;
+    std::vector<uint8_t> ramp_;  // the game's last gamma ramp, given again to a swapped in renderer
     // the last few lookups, in front of the maps (their elements stay put)
     template <typename T>
     struct Recent {
@@ -653,6 +737,12 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) { return std::make_unique<Threaded>(std::move(inner)); }
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) {
+    return std::make_unique<Threaded>(std::move(inner), false, app::Renderer::D3D12);
+}
+
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, app::Renderer renderer) {
+    return std::make_unique<Threaded>(std::move(inner), true, renderer);
+}
 
 }  // namespace gpu

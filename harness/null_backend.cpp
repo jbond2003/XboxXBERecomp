@@ -35,7 +35,8 @@ public:
         if (drawing_) reference::Draw(s, prim, start, count, indices);
         if (list_) List(s, prim, start, count);
     }
-    void Copy(const Surface& src, const Surface& dst, uint32_t n, uint32_t rects, uint32_t points) override {
+    // the source's scale is left out: the reference renderer's surfaces are the console's own size
+    void Copy(const Surface& src, const Surface& dst, uint32_t n, uint32_t rects, uint32_t points, float, float) override {
         if (drawing_) reference::Copy(src, dst, n, rects, points);
         else CopySurfaceMemory(src, dst, n, rects, points);
     }
@@ -133,5 +134,8 @@ private:
 }  // namespace
 
 std::unique_ptr<Backend> CreateBackend() { return std::make_unique<NullBackend>(); }
+// one renderer here, whatever the setting names
+app::Renderer Renderer(app::Renderer setting) { return setting; }
+std::unique_ptr<Backend> CreateRenderer(app::Renderer) { return CreateBackend(); }
 
 }  // namespace gpu

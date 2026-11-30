@@ -8,7 +8,6 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <atomic>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -16,17 +15,41 @@
 #include <toml++/toml.hpp>
 
 #include "app/app.h"
+#include "audio/audio.h"
 #include "core/log.h"
+#include "gpu/backend.h"
 
 namespace app {
 
 namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
+// by Renderer
+const char* kRenderers[] = {"d3d11", "d3d12", "vulkan"};
+
+// settings files before the renderer key had direct3d = 11 or 12
+Renderer ParseRenderer(const toml::table& t, Renderer fallback) {
+    std::string name = t["renderer"].value_or(std::string());
+    for (uint32_t i = 0; i < std::size(kRenderers); i++) {
+        if (name == kRenderers[i]) return Renderer(i);
+    }
+    if (auto old = t["direct3d"].value<int64_t>()) return *old == 11 ? Renderer::D3D11 : Renderer::D3D12;
+    return fallback;
+}
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
 
 }  // namespace
+
+// Wine and Proton run Vulkan natively and Direct3D through a translation layer.
+// Asked once: every Settings made takes it as its default, and the answer needs a look at the graphics adapters.
+Renderer DefaultRenderer() {
+    static const Renderer renderer = [] {
+        if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) return Renderer::Vulkan;
+        return gpu::D3D12Supported() ? Renderer::D3D12 : Renderer::D3D11;
+    }();
+    return renderer;
+}
 
 Settings& Get() {
     static Settings s;
@@ -39,6 +62,7 @@ void Load() {
     try {
         t = toml::parse_file(File().string());
     } catch (...) {
+        audio::SetOutputMode(s.audio_output);  // no file yet: the default still reaches the output
         return;
     }
     std::string mode = t["display_mode"].value_or(std::string(kModes[uint32_t(s.display_mode)]));
@@ -52,6 +76,7 @@ void Load() {
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.msaa = t["msaa"].value_or(s.msaa);
     s.smaa = t["smaa"].value_or(s.smaa);
+    s.renderer = ParseRenderer(t, s.renderer);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
@@ -60,11 +85,13 @@ void Load() {
     s.hdr_paper = std::min(t["hdr_paper_white_nits"].value_or(s.hdr_paper), 1000u);
     s.hdr_black = std::min(t["hdr_black_level"].value_or(s.hdr_black), kHdrBlackLevels);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
+    s.audio_output = std::min(t["audio_output"].value_or(s.audio_output), audio::kOutputMono);
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
         else *o.value = t[o.key].value_or(*o.value);
     }
     if (kGame.load) kGame.load(&t);
+    audio::SetOutputMode(s.audio_output);
 }
 
 namespace {
@@ -80,6 +107,7 @@ toml::table Table() {
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
                   {"smaa", s.smaa},
+                  {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"custom_textures", s.custom_textures},
                   {"dump_textures", s.dump_textures},
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
@@ -87,7 +115,8 @@ toml::table Table() {
                   {"hdr_peak_nits", int64_t(s.hdr_peak)},
                   {"hdr_paper_white_nits", int64_t(s.hdr_paper)},
                   {"hdr_black_level", int64_t(s.hdr_black)},
-                  {"join_ip", s.join_ip}};
+                  {"join_ip", s.join_ip},
+                  {"audio_output", int64_t(s.audio_output)}};
     for (const Option& o : kGame.options) {
         if (o.flag) t.insert(o.key, *o.flag);
         else t.insert(o.key, int64_t(*o.value));
@@ -98,9 +127,14 @@ toml::table Table() {
 
 }  // namespace
 
+// written beside the real file and renamed over it, so a crash mid save keeps the old settings
 void Save() {
-    std::ofstream f(File());
+    std::filesystem::path tmp = File();
+    tmp += ".tmp";
+    std::ofstream f(tmp);
     f << Table() << "\n";
+    f.close();
+    if (f) MoveFileExW(tmp.c_str(), File().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
 void LogSettings() {
@@ -129,21 +163,6 @@ Mode Output() {
     return Desktop();
 }
 
-bool Widescreen() {
-    float asked = g_asked_shape.load(std::memory_order_relaxed);
-    if (asked > 0.0f) return asked >= 1.5f;
-    // asked per frame and per HUD quad: the desktop mode lookup only runs when the resolution setting changes
-    static std::atomic<uint64_t> key{~0ull};
-    static std::atomic<bool> wide{true};
-    const Settings& s = Get();
-    uint64_t k = uint64_t(s.width) << 32 | s.height;
-    if (key.exchange(k) != k) {
-        Mode m = Output();
-        wide = m.width * 2 >= m.height * 3;  // 3:2 or wider
-    }
-    return wide;
-}
-
 // Output for every frame: the desktop mode lookup reads the registry, so it runs again only when the resolution
 // setting or the window's monitor changes
 Mode CachedOutput() {
@@ -164,6 +183,15 @@ Mode CachedOutput() {
         mode = Output();
     }
     return mode;
+}
+
+// asked per frame and per HUD quad: CachedOutput costs a monitor lookup, the registry only on a change
+bool Widescreen() {
+    // a title's own setting for the picture's shape decides instead of the output
+    float asked = g_asked_shape.load(std::memory_order_relaxed);
+    if (asked > 0.0f) return asked >= 1.5f;
+    Mode m = CachedOutput();
+    return m.width * 2 >= m.height * 3;  // 3:2 or wider
 }
 
 float RenderScale(uint32_t guest_height) {
