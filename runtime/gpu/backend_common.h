@@ -89,6 +89,10 @@ constexpr float kDepthFar = 0;
 // Windows HDR: an HDR10 swap chain shows SDR as Windows does; SDR white in nits when Windows can't tell
 constexpr DXGI_FORMAT kHdr10Format = DXGI_FORMAT_R10G10B10A2_UNORM;
 constexpr float kDefaultPaperNits = 200.0f;
+// the HDR setting (app::Settings::hdr): the peak when neither the display nor the setting tells, and the most a
+// display is believed to reach
+constexpr float kDefaultPeakNits = 1000;
+constexpr float kMaxDisplayPeak = 4000;
 
 // D3DBLEND, the console uses GL values
 constexpr uint32_t kBlendDestColor = 0x306;  // D3DBLEND_DESTCOLOR
@@ -348,5 +352,11 @@ void WriteFrameSave(const FrameSave& save, std::vector<uint8_t>& px, const char*
 // the output showing monitor mon, false when no adapter has it; Windows' SDR brightness there in nits
 bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc);
 float SdrWhiteNits(HMONITOR mon);
+// kHdrHlsl hdr10's p0 from the settings: paper white (else sdr_white, Windows' SDR content brightness) and the peak
+// (else display_peak, the display's own, 0 when it does not tell) in nits, and the black level as the shadows' power
+struct HdrLevels {
+    float paper, peak, power;
+};
+HdrLevels HdrSettingLevels(float sdr_white, float display_peak);
 
 }  // namespace gpu

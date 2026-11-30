@@ -67,8 +67,6 @@ constexpr uint32_t kDsvCount = 256;
 // targets of their own, the window's size, and a third, the frame's size, tells the 3D scene from what is drawn over it
 constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_UNORM;  // the frame before PQ
 constexpr int kOutFrame = 0, kOutPanel = 1, kOutMix = 2, kOutTargets = 3;
-constexpr float kDefaultPeakNits = 1000;  // when neither the display nor the setting tells
-constexpr float kMaxDisplayPeak = 4000;   // a display reporting more is not believed
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
 
@@ -3590,17 +3588,10 @@ bool D3D12Backend::DrawHdrFrame(Target* t, ID3D12Resource* shown, D3D12_CPU_DESC
         Transition(out_[i].Get(), out_state_[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
     // paper white: the setting, else Windows' SDR content brightness; the peak: the setting, else the display's own
-    const app::Settings& set = app::Get();
-    float paper = set.hdr_paper ? float(set.hdr_paper) : hdr_sdr_white_;
-    paper = std::clamp(paper, 40.0f, 1000.0f);
-    float peak = set.hdr_peak ? float(set.hdr_peak) : hdr_display_peak_ > 0 ? hdr_display_peak_ : kDefaultPeakNits;
-    peak = std::clamp(peak, paper, 10000.0f);
-    // the black level's twenty steps: the shadows by a power from the root of 2 (darker) to 1 over it (lighter)
-    float level = float(std::min(set.hdr_black, app::kHdrBlackLevels)) / float(app::kHdrBlackLevels);
-    float power = std::pow(2.0f, 0.5f - level);
+    HdrLevels l = HdrSettingLevels(hdr_sdr_white_, hdr_display_peak_);
     ID3D12Resource* const src[3] = {out_[kOutFrame].Get(), out_[kOutPanel].Get(), nullptr};
     const DXGI_FORMAT src_fmt[3] = {kOutFrameFormat, kBgra, kBgra};
-    const float p[8] = {paper, peak, power, 0};
+    const float p[8] = {l.paper, l.peak, l.power, 0};
     return Pass(kHdrHlsl, "vs", "hdr10", kHdr10Format, bb, bb_w_, bb_h_, src, src_fmt, p, -1);
 }
 

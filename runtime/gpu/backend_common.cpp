@@ -954,6 +954,17 @@ bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc) {
     return false;
 }
 
+HdrLevels HdrSettingLevels(float sdr_white, float display_peak) {
+    const app::Settings& set = app::Get();
+    float paper = set.hdr_paper ? float(set.hdr_paper) : sdr_white;
+    paper = std::clamp(paper, 40.0f, 1000.0f);
+    float peak = set.hdr_peak ? float(set.hdr_peak) : display_peak > 0 ? display_peak : kDefaultPeakNits;
+    peak = std::clamp(peak, paper, 10000.0f);
+    // the black level's twenty steps: the shadows by a power from the root of 2 (darker) to 1 over it (lighter)
+    float level = float(std::min(set.hdr_black, app::kHdrBlackLevels)) / float(app::kHdrBlackLevels);
+    return {paper, peak, std::pow(2.0f, 0.5f - level)};
+}
+
 // Windows' SDR content brightness on monitor mon, in nits
 float SdrWhiteNits(HMONITOR mon) {
     MONITORINFOEXW info{};

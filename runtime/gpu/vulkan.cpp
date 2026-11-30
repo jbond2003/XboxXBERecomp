@@ -53,6 +53,8 @@ constexpr uint64_t kStaleFrames = 8;  // frames a target may go unused and still
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
 constexpr VkFormat kSwapFormat = VK_FORMAT_B8G8R8A8_UNORM;
+// the HDR setting's frame before PQ: more than 8 bits, and a format every device can draw into
+constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr VkFormat kDepthVk = VK_FORMAT_D32_SFLOAT_S8_UINT;  // kDepthFormat
 constexpr VkImageLayout kAttachment = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
 constexpr VkImageLayout kReadOnly = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
@@ -95,6 +97,7 @@ VkFormat Vk(DXGI_FORMAT f) {
         case DXGI_FORMAT_R16G16_SINT: return VK_FORMAT_R16G16_SINT;
         case DXGI_FORMAT_R16G16B16A16_SINT: return VK_FORMAT_R16G16B16A16_SINT;
         case DXGI_FORMAT_R10G10B10A2_UNORM: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
         default: return VK_FORMAT_UNDEFINED;
     }
 }
@@ -711,8 +714,12 @@ private:
     bool EnsureSmaaImages(VkFormat fmt, uint32_t w, uint32_t h);
     bool DrawSmaaPasses(Image& src, const char* hlsl);
     void DrawHdr10Frame(Image* shown, Image& bb, bool shot);
+    bool DrawHdrFrame(Target* t, Image* shown, Image& bb, bool shot);
+    void TakeShot();
+    void HdrKeep(const State& s);
+    void DropHdrImages();
     void DrawShotFrame(Image* shown, Image& bb);
-    void BlitFrame(Image& shown);
+    void BlitFrame(Image& shown, bool alpha = false, DXGI_FORMAT rtv = kBgra);
     void RenderUi();
     void PresentImage(uint32_t index);
     void ResetFrame();
@@ -781,6 +788,18 @@ private:
     bool hdr_out_ = false;   // the swap chain is HDR10
     float paper_nits_ = kDefaultPaperNits;
     Image out_[2];  // the frame and the panel, each drawn alone before they go out together
+    // the HDR setting (app::Settings::hdr) on an HDR10 swap chain: the scene's highlights go past SDR white
+    // (DrawHdrFrame). The frame before PQ, what tells the 3D scene from what is drawn over it, and the 3D scene
+    // before anything is drawn over it, kept at the depth of field's steps
+    Image out_frame_;
+    Image out_mix_;
+    Image hdr_scene_;
+    uint64_t hdr_scene_kept_ = UINT64_MAX;  // presents_ of the frame it is of
+    bool hdr_scene_live_ = false;  // the frame being shown is that frame
+    bool hdr_scene_late_ = false;  // the last frame had a gun's scene and its end: this frame's copy waits for that
+    bool hdr_failed_ = false;  // its targets or its shaders could not be made: SDR white until the setting is switched
+    bool hdr_front_ = false;   // the window was the one in front at the last present
+    float hdr_display_peak_ = 0;  // nits, 0 when the display does not tell
     // SMAA (app::Settings::smaa): its edges, its blend weights and the blended frame, and its two lookups
     Image smaa_[kSmaaTargets];
     Image ao_[kAoTargets];
@@ -969,6 +988,7 @@ VulkanBackend::~VulkanBackend() {
         for (Image& d : dummy_) DestroyImage(d);
         DestroyImage(lut_);
         for (Image& i : out_) DestroyImage(i);
+        for (Image* i : {&out_frame_, &out_mix_, &hdr_scene_}) DestroyImage(*i);
         for (Image& i : smaa_) DestroyImage(i);
         for (Image& i : ao_) DestroyImage(i);
         for (Image& i : smaa_lut_) DestroyImage(i);
@@ -2892,17 +2912,23 @@ void VulkanBackend::DepthOfFieldStep(const State& s, uint32_t flags) {
     uint32_t draws = dof_draws_;
     dof_draws_ = 0;
     if (dof_stage_ == 0) {
-        if (draws >= kWorldDraws) dof_stage_ = 1;
+        if (draws >= kWorldDraws) {
+            dof_stage_ = 1;
+            // (not when the last frame went on to the gun's end, where this frame's copy is then made: one a frame)
+            if (!hdr_scene_late_) HdrKeep(s);
+        }
         return;
     }
     if (dof_stage_ != 1) return;
     dof_stage_ = 2;
-    if (!draws) return;
-    // the gun by its own depth first, then the frame around the sight picture
-    float gun = std::clamp(g_gun_blur.load(std::memory_order_relaxed), 0.0f, 1.0f);
-    float around = std::clamp(g_dof.load(std::memory_order_relaxed), 0.0f, 1.0f);
-    if (gun > 0.01f) GunBlur(s, gun);
-    if (around > 0.01f) DepthOfField(s, around);
+    if (draws) {
+        // the gun by its own depth first, then the frame around the sight picture
+        float gun = std::clamp(g_gun_blur.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        float around = std::clamp(g_dof.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        if (gun > 0.01f) GunBlur(s, gun);
+        if (around > 0.01f) DepthOfField(s, around);
+    }
+    HdrKeep(s);
 }
 
 void VulkanBackend::GunBlur(const State& s, float amount) {
@@ -3061,8 +3087,19 @@ void VulkanBackend::FinishCapture(const Surface& front) {
 
 // a factory made before Windows HDR was switched no longer tells
 void VulkanBackend::DetectHdr() {
-    HMONITOR mon = MonitorFromWindow(static_cast<HWND>(app::Window()), MONITOR_DEFAULTTONEAREST);
-    if (factory_ && mon == hdr_mon_ && factory_->IsCurrent()) return;
+    HWND hwnd = static_cast<HWND>(app::Window());
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    bool front = GetForegroundWindow() == hwnd;
+    bool back = front && !hdr_front_;
+    hdr_front_ = front;
+    if (factory_ && mon == hdr_mon_ && factory_->IsCurrent()) {
+        // the window is back in front: the SDR content brightness slider in Windows' settings may have been moved
+        if (back && hdr_display_) {
+            paper_nits_ = SdrWhiteNits(mon);
+            app::g_hdr_sdr_white.store(paper_nits_, std::memory_order_relaxed);
+        }
+        return;
+    }
     hdr_mon_ = mon;
     if (!factory_ || !factory_->IsCurrent()) {
         factory_.Reset();
@@ -3071,8 +3108,14 @@ void VulkanBackend::DetectHdr() {
     DXGI_OUTPUT_DESC1 desc{};
     bool found = factory_ && FindOutput(factory_.Get(), mon, desc);
     hdr_display_ = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    hdr_display_peak_ = found && desc.MaxLuminance > 0 && desc.MaxLuminance <= kMaxDisplayPeak ? desc.MaxLuminance : 0;
     paper_nits_ = SdrWhiteNits(mon);
-    LOGR("Display HDR: %s, SDR white %.0f nits", hdr_display_ ? "on" : "off", paper_nits_);
+    app::g_hdr_display.store(hdr_display_, std::memory_order_relaxed);
+    app::g_hdr_display_peak.store(hdr_display_peak_, std::memory_order_relaxed);
+    app::g_hdr_sdr_white.store(paper_nits_, std::memory_order_relaxed);
+    LOGR("Display HDR: %s, SDR white %.0f nits, peak %.0f nits%s; the HDR setting is %s", hdr_display_ ? "on" : "off",
+         paper_nits_, hdr_display_peak_ > 0 ? hdr_display_peak_ : kDefaultPeakNits,
+         hdr_display_peak_ > 0 ? "" : " (not told)", app::Get().hdr ? "on" : "off");
 }
 
 void VulkanBackend::ResizeSwap() {
@@ -3234,12 +3277,23 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     bb.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     // one screenshot at a time: the next waits for the last to be saved
     bool shot = !shot_.picture.buffer && g_screenshot.exchange(false);
+    // the HDR setting: on an HDR10 swap chain the scene's highlights go past SDR white; off, or where that can't be
+    // drawn, the whole picture is at SDR white
+    bool set = app::Get().hdr;
+    if (!set) hdr_failed_ = false;  // switched off and on again is another try
+    bool stretched = hdr_out_ && set && !hdr_failed_;
+    app::g_hdr_out.store(stretched, std::memory_order_relaxed);
+    if (!stretched) DropHdrImages();
     if (hdr_out_) {
         // without its targets an HDR10 swap chain image stays black
-        if (EnsureOutTargets()) {
-            DrawHdr10Frame(shown, bb, shot);
-        } else {
+        if (!EnsureOutTargets()) {
             ClearImage(bb);
+        } else if (!stretched) {
+            DrawHdr10Frame(shown, bb, shot);
+        } else if (!DrawHdrFrame(t, shown, bb, shot)) {
+            hdr_failed_ = true;
+            LOGR("vulkan: the HDR picture could not be drawn: the picture is the SDR one");
+            DrawHdr10Frame(shown, bb, shot);
         }
         Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         return;
@@ -3345,18 +3399,7 @@ void VulkanBackend::DrawHdr10Frame(Image* shown, Image& bb, bool shot) {
     if (shown) BlitFrame(*shown);
     SetBlitTarget(out_[1]);
     RenderUi();
-    uint64_t bytes = uint64_t(bb_w_) * bb_h_ * 4;
-    if (shot && CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, shot_.picture) &&
-        CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, shot_.panel)) {
-        CopyToBuffer(out_[0], shot_.picture, bb_w_, bb_h_);
-        CopyToBuffer(out_[1], shot_.panel, bb_w_, bb_h_);
-        shot_.w = bb_w_;
-        shot_.h = bb_h_;
-        shot_.taken = true;
-    } else if (shot) {
-        DestroyBuffer(shot_.picture);
-        LOGW("vulkan: no picture of the window for a screenshot");
-    }
+    if (shot) TakeShot();
     Transition(out_[0], kReadOnly);
     Transition(out_[1], kReadOnly);
     SetBlitTarget(bb);
@@ -3365,11 +3408,107 @@ void VulkanBackend::DrawHdr10Frame(Image* shown, Image& bb, bool shot) {
     DrawFullScreen(p, c, sizeof(c), views);
 }
 
-void VulkanBackend::BlitFrame(Image& shown) {
+// copies of the frame in out_[0] and the panel in out_[1] for a screenshot
+void VulkanBackend::TakeShot() {
+    uint64_t bytes = uint64_t(bb_w_) * bb_h_ * 4;
+    if (CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, shot_.picture) &&
+        CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostRead, shot_.panel)) {
+        CopyToBuffer(out_[0], shot_.picture, bb_w_, bb_h_);
+        CopyToBuffer(out_[1], shot_.panel, bb_w_, bb_h_);
+        shot_.w = bb_w_;
+        shot_.h = bb_h_;
+        shot_.taken = true;
+    } else {
+        DestroyBuffer(shot_.picture);
+        LOGW("vulkan: no picture of the window for a screenshot");
+    }
+}
+
+// The HDR setting's picture: the frame into a target of its own and the panel into out_[1], then both into the swap
+// chain image (bb) as HDR10. Where the frame still is the 3D scene kept by HdrKeep, its highlights are stretched
+// towards the peak; what was drawn over the scene since (the HUD), a frame with no scene (a menu, a movie, a loading
+// screen) and the panel are at paper white. False, with nothing drawn, when it can't be made
+bool VulkanBackend::DrawHdrFrame(Target* t, Image* shown, Image& bb, bool shot) {
+    constexpr float kSame = 2.0f / 255, kSoft = 14.0f / 255;  // hdr_mix's: still the scene, and no longer
+    VkFormat frame_format = Vk(kOutFrameFormat);
+    VkPipeline last = EnsurePassPipeline({kHdrHlsl, "vs", "hdr10", bb.format});
+    if (!last || !EnsurePassPipeline({kBlitHlsl, "vs", "psmain", frame_format})) return false;
+    if (out_frame_.image && (out_frame_.w != bb_w_ || out_frame_.h != bb_h_)) Retire(out_frame_);
+    if (!out_frame_.image && !CreateImage({frame_format, bb_w_, bb_h_, kColorUsage}, out_frame_)) {
+        LOGE("vulkan: no %ux%u target for the HDR picture", bb_w_, bb_h_);
+        return false;
+    }
+    bool mixed = false;
+    if (t && shown && hdr_scene_live_ && hdr_scene_.image && hdr_scene_.w == t->w && hdr_scene_.h == t->h) {
+        if (out_mix_.image && (out_mix_.w != t->w || out_mix_.h != t->h)) Retire(out_mix_);
+        if (out_mix_.image || CreateImage({kSwapFormat, t->w, t->h, kColorUsage}, out_mix_)) {
+            const float p[8] = {kSame, kSoft, float(t->w), float(t->h)};
+            mixed = DrawPass({kHdrHlsl, "vs", "hdr_mix", &out_mix_, {shown, &hdr_scene_}, p, 8});
+        }
+        if (mixed) {
+            shown = &out_mix_;
+            Transition(out_mix_, kReadOnly);
+        }
+    }
+    ClearImage(out_frame_);
+    ClearImage(out_[1]);
+    SetBlitTarget(out_frame_);
+    // (without hdr_mix's alpha the blit writes 1: all of the frame is at paper white)
+    if (shown) BlitFrame(*shown, mixed, kOutFrameFormat);
+    if (shot) {
+        // a PNG holds an SDR picture: the frame as an SDR window shows it, the panel put over it when it is saved
+        ClearImage(out_[0]);
+        SetBlitTarget(out_[0]);
+        if (shown) BlitFrame(*shown);
+    }
+    SetBlitTarget(out_[1]);
+    RenderUi();
+    if (shot) TakeShot();
+    Transition(out_frame_, kReadOnly);
+    Transition(out_[1], kReadOnly);
+    SetBlitTarget(bb);
+    // paper white: the setting, else Windows' SDR content brightness; the peak: the setting, else the display's own
+    HdrLevels l = HdrSettingLevels(paper_nits_, hdr_display_peak_);
+    const float p[8] = {l.paper, l.peak, l.power, 0};
+    const VkImageView views[kStages] = {out_frame_.view, out_[1].view};
+    DrawFullScreen(last, p, sizeof(p), views);
+    return true;
+}
+
+// the HDR setting's own images, when it is off or the swap chain is not HDR10
+void VulkanBackend::DropHdrImages() {
+    if (!out_frame_.image && !out_mix_.image && !hdr_scene_.image) return;
+    for (Image* i : {&out_frame_, &out_mix_, &hdr_scene_}) Retire(*i);
+    hdr_scene_kept_ = UINT64_MAX;
+    hdr_scene_live_ = false;
+}
+
+// The HDR setting: the 3D scene is done, the world or the world and the gun (s its targets), and nothing is drawn
+// over it yet. A copy is kept for the frame's end, where what has changed since is the HUD (DrawHdrFrame).
+void VulkanBackend::HdrKeep(const State& s) {
+    if (!app::g_hdr_out.load(std::memory_order_relaxed)) return;
+    Target* rt = FindTarget(s.rt, false);
+    if (!rt) return;
+    if (hdr_scene_.image && (hdr_scene_.w != rt->w || hdr_scene_.h != rt->h || hdr_scene_.format != rt->img.format)) {
+        Retire(hdr_scene_);
+    }
+    if (!hdr_scene_.image && !CreateImage({rt->img.format, rt->w, rt->h, kTextureUsage}, hdr_scene_)) return;
+    Transition(rt->img, kCopySource);
+    Transition(hdr_scene_, kCopyDest);
+    EndRendering();
+    VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    VkImageCopy c{layer, {0, 0, 0}, layer, {0, 0, 0}, {rt->w, rt->h, 1}};
+    vkCmdCopyImage(Cmd(), rt->img.image, kCopySource, hdr_scene_.image, kCopyDest, 1, &c);
+    Transition(hdr_scene_, kReadOnly);
+    hdr_scene_kept_ = presents_;
+}
+
+// alpha: the frame's own alpha is written, else 1; rtv: the open target's format
+void VulkanBackend::BlitFrame(Image& shown, bool alpha, DXGI_FORMAT rtv) {
     FramePlace at = PlaceFrame(float(bb_w_), float(bb_h_));
     SetViewport(at.x, at.y, at.w, at.h);
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
-    Blit(shown.view, at.uv, {.gamma = gamma_});
+    Blit(shown.view, at.uv, {.gamma = gamma_, .alpha = alpha, .rtv = rtv});
 }
 
 // what the frame shows: the target, SMAA's blend of it when that is on
@@ -3506,6 +3645,9 @@ void VulkanBackend::Present(const Surface& front) {
         if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
         hold_.shown = t ? t->data : 0;
     }
+    // the scene kept for the HDR picture is this frame's when the title drew it; a frame shown again keeps what it had
+    if (hold_.drew) hdr_scene_live_ = hdr_scene_kept_ == presents_;
+    hdr_scene_late_ = dof_stage_ == 2;
     hold_.drew = false;
     dof_draws_ = 0;
     dof_stage_ = 0;
