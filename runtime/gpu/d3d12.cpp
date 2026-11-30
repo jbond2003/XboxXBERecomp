@@ -2838,10 +2838,11 @@ void D3D12Backend::ListPipeline(uint64_t h, const PsoKey& k) {
 
 // A draw that can be left out of some frames while other threads make its shaders and its pipeline: one of the world,
 // tested against a depth buffer, which the title draws again every frame. What is laid over the screen untested (a
-// menu, a loading picture, a copy into a texture) may be drawn once and looked at for long: it is made at once.
+// menu, a loading picture, a copy into a texture) may be drawn once and looked at for long: it is made at once. So is
+// what goes into the shadow picture's depth, which a title may draw once and have kept (d3d::SunKeep).
 bool D3D12Backend::CanWait(const State& s, const Assembled& a, bool into_sun) const {
     if (warm_threads_.empty() || !g_late_shaders.load(std::memory_order_relaxed)) return false;
-    return bound_ds_ && (s.rs[kRsZEnable] || into_sun) && !a.pretransformed && !cap_ && !ext_;
+    return bound_ds_ && s.rs[kRsZEnable] && !into_sun && !a.pretransformed && !cap_ && !ext_;
 }
 
 // EnsurePipeline for a draw that can wait: the pipeline there is, or none while the threads make it, of the draw's
