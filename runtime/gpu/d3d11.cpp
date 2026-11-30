@@ -205,6 +205,7 @@ struct Tex {
     const Tex* swap = nullptr;  // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
     uint32_t pack_gen = 0;      // latch_gen_ the key was taken at, 0 after new bytes
+    uint8_t mark = 0;           // texture_override::Marks of its bytes, taken with the key
 };
 
 // a draw's four texture stages: BindStageTexturesAndTargets fills them, the constants, views and samplers read them
@@ -375,6 +376,9 @@ private:
     void SetViewportScissor(const State& s, uint32_t gw);
     void CaptureTextures(const State& s, const DrawTextures& stages);
     void DrawGeometry(const Assembled& a);
+    bool MirrorReady(const State& s);
+    void MirrorKeep(const State& s);
+    void DrawMirror(const State& s, const Assembled& a, const DrawShaders& sh, const PsoKey& k);
     UINT Stream(const void* p, UINT size, UINT align, ComPtr<ID3D11Buffer>& buf);
 
     // visibility tests
@@ -545,6 +549,31 @@ private:
     bool sun_shade_failed_ = false;  // the ambient occlusion's pass that reads it did not compile: the plain one
     float sun_view_[4 * kSunViewRects] = {};  // d3d::SunOcclusion's
     bool sun_view_on_ = false;
+    // Reflections and the new water (d3d::Reflections, d3d::Water), as the Direct3D 12 renderer has them: a frame's
+    // view as the title sent it (p), with what a mirroring draw of the frame then told of it, the view z's two values
+    // and the viewport in target pixels; this frame's and the last's
+    struct MirrorView {
+        float p[4 * kMirrorRects] = {};
+        float zp[2] = {};
+        float vp[4] = {};
+        uint64_t sent = UINT64_MAX;  // presents_ it was sent in
+        bool placed = false;         // zp and vp are filled
+    };
+    MirrorView mirror_v_[2];
+    bool mirror_ok_ = false;             // this frame's mirroring draws get their second draw (set with placed)
+    bool mirror_read_ = false;           // and it reads the last frame's copies (a water drawn whole may go without)
+    float mirror_[26][4] = {};           // DrawConstants::mirror
+    uint64_t mirror_seen_ = UINT64_MAX;  // presents_ of the last frame with a mirroring draw
+    // single sample copies of the scene's colour and depth as the last frame's world left them, made while mirroring
+    // draws are about
+    ComPtr<ID3D11Texture2D> mirror_c_, mirror_z_;
+    ComPtr<ID3D11ShaderResourceView> mirror_c_srv_, mirror_z_srv_;
+    uint32_t mirror_w_ = 0, mirror_h_ = 0;
+    DXGI_FORMAT mirror_fmt_ = DXGI_FORMAT_UNKNOWN;
+    uint64_t mirror_kept_ = UINT64_MAX;  // presents_ of the frame they are of
+    ID3DBlob* mirror_ps_ = nullptr;
+    uint64_t mirror_ph_ = 0;
+    bool mirror_failed_ = false;  // its shader did not compile, or no copies: no second draws
     // HDR10 output (app::Settings::hdr), as Direct3D 12's: the display the window is on and what it tells, what the
     // swap chain was asked for and gives
     ComPtr<IDXGIFactory4> hdr_factory_;  // asks the displays: made anew when they change
@@ -1473,6 +1502,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindGuestTexture(const State& s, int sta
     }
     if (tx.pack_gen != latch_gen_) LatchPackKey(tx, d, fi, colours);
     if (tx.pack_key) LatchPackImage(tx);
+    if (stage == 0 && (tx.mark & texture_override::kMirror)) stages.mirror = true;
     const Tex& drawn = tx.swap ? *tx.swap : tx;
     stages.levels[stage] = drawn.levels;
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
@@ -1578,6 +1608,7 @@ void D3D11Backend::LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo&
     texturedumper::Dump(key, d, p, colours);
     // dumping alone keys the bytes too: the pack image is not drawn then
     tx.pack_key = texturedumper::Replacing() ? key : 0;
+    tx.mark = texture_override::Marks(d, p);
     // the title's own picture comes before the pack's
     if (auto pic = texture_override::Find(d, p, scale_)) {
         tx.swap = OverrideTexture(std::move(pic));
@@ -1790,6 +1821,7 @@ void D3D11Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     float rt_shift = reads_target ? RenderTargetShift(s, sh, TargetScale()) : 0.0f;
     FillTextureConstants(s, stages, rt_shift, c);
     std::memcpy(c.sun, sun_, sizeof(c.sun));
+    std::memcpy(c.mirror, mirror_, sizeof(c.mirror));
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
@@ -1986,6 +2018,9 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     k.sprite = sh.sprite;
     const Program* prog = EnsureProgram(k, sh.vs_code, sh.ps_code);
     if (!prog->vs) return;
+    // a solid surface with a mirroring texture: drawn again after, with the last frame's picture mirrored in it
+    bool mirror = stages.mirror && !k.blend && k.zen && k.has_rt && k.topo == uint32_t(Topology::Triangles) &&
+                  !sh.quad && !sh.sprite && MirrorReady(s);
     ctx_->VSSetShader(prog->vs.Get(), nullptr, 0);
     ctx_->GSSetShader(prog->gs.Get(), nullptr, 0);
     ctx_->PSSetShader(prog->ps.Get(), nullptr, 0);
@@ -2010,6 +2045,167 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     uint32_t query = BeginCountedDraw(s);
     DrawGeometry(a);
     EndCountedDraw(query);
+    if (mirror) DrawMirror(s, a, sh, k);
+}
+
+// A mirroring draw of the frame's scene (stage 0's texture marked, bound_rt_ and bound_ds_ its targets): whether it
+// gets its second draw. The frame's first such draw says where the view lies in the target (the title's Reflections
+// call comes before the scene has set its viewport) and fills the constants; the answer holds for the frame.
+// It takes the last frame's view, the copies made of that frame and the same viewport in both; a water drawn whole
+// (d3d::Water) is drawn without them too, with the sky's colour for its mirror.
+bool D3D11Backend::MirrorReady(const State& s) {
+    MirrorView& now = mirror_v_[0];
+    if (now.sent != presents_ || mirror_failed_) return false;
+    Target* rt = bound_rt_;
+    if (!rt || !bound_ds_ || rt->gw != guest_w_ || rt->gh != guest_h_) return false;
+    mirror_seen_ = presents_;
+    if (now.placed) return mirror_ok_;
+    const Viewport& v = s.viewport;
+    float sc = float(rt->w) / float(rt->gw);
+    float x0 = std::clamp(std::floor(float(v.x) * sc), 0.0f, float(rt->w));
+    float y0 = std::clamp(std::floor(float(v.y) * sc), 0.0f, float(rt->h));
+    float x1 = std::clamp(std::floor(float(v.x + v.w) * sc), 0.0f, float(rt->w));
+    float y1 = std::clamp(std::floor(float(v.y + v.h) * sc), 0.0f, float(rt->h));
+    if (x1 <= x0 || y1 <= y0 || v.max_z <= v.min_z) return false;
+    const float* p = now.p;
+    float zr = v.max_z - v.min_z;
+    now.vp[0] = x0, now.vp[1] = y0, now.vp[2] = x1 - x0, now.vp[3] = y1 - y0;
+    // (as Occlusion: the title's depth is 1 - the stored one)
+    now.zp[0] = p[4] * zr;
+    now.zp[1] = float(1.0 - (double(v.min_z) + double(p[5]) * double(zr)));
+    now.placed = true;
+    mirror_ok_ = false;
+    const MirrorView& was = mirror_v_[1];
+    bool last = was.placed && was.sent + 1 == presents_ && !std::memcmp(was.vp, now.vp, sizeof(now.vp));
+    bool copies = mirror_c_srv_ && mirror_z_srv_ && mirror_kept_ + 1 == presents_ && mirror_w_ == rt->w &&
+                  mirror_h_ == rt->h && mirror_fmt_ == rt->fmt;
+    bool whole = p[23] > 0;
+    mirror_read_ = last && copies;
+    if (!mirror_read_ && !whole) return false;
+    if (!mirror_ps_) {
+        mirror_ps_ = Compile(MirrorHlsl(), "main", "ps_5_0", mirror_ph_);
+        if (!mirror_ps_) {
+            mirror_failed_ = true;
+            LOGE("d3d11: the reflections' shader did not compile: surfaces are drawn without");
+            return false;
+        }
+        LOGR("d3d11: %s, from the last frame's picture, %ux%u", whole ? "new water on, its mirror" : "reflections on",
+             rt->w, rt->h);
+    }
+    // the view matrices' rows (the world's axes in view space) and places; with no last frame to read, this one's
+    // stands in its place and the shader is told not to read
+    const MirrorView& from = mirror_read_ ? was : now;
+    const float* a = p + 8;
+    const float* b = from.p + 8;
+    const float* t = p + 17;
+    const float* u = from.p + 17;
+    float (*m)[4] = mirror_;
+    for (int i = 0; i < 4; i++) m[0][i] = p[i], m[2][i] = from.p[i];
+    m[1][0] = now.zp[0], m[1][1] = now.zp[1], m[1][2] = p[6], m[1][3] = p[7];
+    m[3][0] = from.zp[0], m[3][1] = from.zp[1], m[3][2] = mirror_read_ ? 1.0f : 0.0f, m[3][3] = 0;
+    // this view to the world (the rotation's transpose), the world to the last view
+    for (int j = 0; j < 3; j++) {
+        float place = u[j];
+        for (int c = 0; c < 3; c++) {
+            float e = a[0 + c] * b[0 + j] + a[3 + c] * b[3 + j] + a[6 + c] * b[6 + j];
+            m[4 + j][c] = e;
+            place -= t[c] * e;
+        }
+        m[4 + j][3] = place;
+    }
+    // (with w the dot with (position, 1) is the height in the world)
+    for (int c = 0; c < 3; c++) m[7][c] = a[6 + c];
+    m[7][3] = -(t[0] * a[6] + t[1] * a[7] + t[2] * a[8]);
+    for (int r = 0; r < 2; r++) {
+        float place = 0;
+        for (int c = 0; c < 3; c++) {
+            m[8 + r][c] = a[r * 3 + c];
+            place -= t[c] * a[r * 3 + c];
+        }
+        m[8 + r][3] = place;
+    }
+    std::memcpy(m[10], now.vp, sizeof(now.vp));
+    // the water drawn whole: its colour and how rough, the sky and the glint, the way to the sun in view space
+    for (int c = 0; c < 4; c++) m[11][c] = p[20 + c], m[12][c] = p[24 + c];
+    for (int c = 0; c < 3; c++) m[13][c] = p[28] * a[c] + p[29] * a[3 + c] + p[30] * a[6 + c];
+    m[13][3] = p[31];  // how hard it rains
+    std::memcpy(m[14], p + 32, sizeof(float) * 4 * 12);  // what fell in it
+    mirror_ok_ = true;
+    return true;
+}
+
+// The draw just made, again: the same geometry (its buffers are still set) and vertex shader, the mirror's pixel
+// shader blended over it by its alpha where the surface is the nearest thing (its own depth, drawn a moment ago,
+// passes), writing no depth. A water drawn whole is the same draw: its alpha is 1 but far off and in the fog.
+void D3D11Backend::DrawMirror(const State& s, const Assembled& a, const DrawShaders& sh, const PsoKey& k) {
+    constexpr uint32_t kSrcAlpha = 0x302, kInvSrcAlpha = 0x303, kAdd = 0x8006;  // as the title's states hold them
+    constexpr uint32_t kLessEqual = 0x203;
+    constexpr uint32_t kColour = 7;  // red, green and blue: the target's alpha stays the surface's
+    PsoKey mk;
+    std::memcpy(&mk, &k, sizeof(mk));
+    mk.ps = mirror_ph_;
+    mk.blend = 1;
+    mk.src = kSrcAlpha;
+    mk.dst = kInvSrcAlpha;
+    mk.op = kAdd;
+    mk.wmask = k.wmask & kColour;
+    mk.zwrite = 0;
+    mk.zfunc = kLessEqual;
+    const Program* prog = EnsureProgram(mk, sh.vs_code, mirror_ps_);
+    if (!prog->vs || !prog->ps) return;
+    ctx_->PSSetShader(prog->ps.Get(), nullptr, 0);
+    ApplyStates(s, mk);
+    // (not read: null views, the shader loads none of them)
+    ID3D11ShaderResourceView* from[4] = {};
+    if (mirror_read_) from[0] = mirror_c_srv_.Get(), from[1] = mirror_z_srv_.Get();
+    ctx_->PSSetShaderResources(0, 4, from);
+    if (a.index_count) {
+        ctx_->DrawIndexed(a.index_count, 0, a.base_vertex);
+    } else {
+        ctx_->Draw(a.draw_count, 0);
+    }
+}
+
+// The world's scene is done (s its targets): its colour and depth are kept for the next frame's mirroring draws, in a
+// frame the title sent Reflections and while such draws were seen in the last half second of frames.
+void D3D11Backend::MirrorKeep(const State& s) {
+    constexpr uint64_t kIdle = 30;
+    if (mirror_v_[0].sent != presents_ || mirror_failed_ || mirror_seen_ == UINT64_MAX || presents_ - mirror_seen_ > kIdle) return;
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || ds->w != rt->w || ds->h != rt->h) return;
+    if (!mirror_c_srv_ || !mirror_z_srv_ || mirror_w_ != rt->w || mirror_h_ != rt->h || mirror_fmt_ != rt->fmt) {
+        mirror_c_srv_.Reset();
+        mirror_z_srv_.Reset();
+        mirror_c_.Reset();
+        mirror_z_.Reset();
+        mirror_w_ = rt->w;
+        mirror_h_ = rt->h;
+        mirror_fmt_ = rt->fmt;
+        // (the depth's copy is made as the depth itself is: a copy takes the same format, read through the same view)
+        D3D11_TEXTURE2D_DESC cd = Texture2DDesc(rt->fmt, rt->w, rt->h);
+        D3D11_TEXTURE2D_DESC zd = Texture2DDesc(kDepthTypeless, ds->w, ds->h);
+        zd.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = kDepthRead;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MipLevels = 1;
+        if (FAILED(dev_->CreateTexture2D(&cd, nullptr, &mirror_c_)) ||
+            FAILED(dev_->CreateShaderResourceView(mirror_c_.Get(), nullptr, &mirror_c_srv_)) ||
+            FAILED(dev_->CreateTexture2D(&zd, nullptr, &mirror_z_)) ||
+            FAILED(dev_->CreateShaderResourceView(mirror_z_.Get(), &sv, &mirror_z_srv_))) {
+            mirror_c_srv_.Reset();
+            mirror_z_srv_.Reset();
+            mirror_failed_ = true;
+            LOGE("d3d11: no copies of the frame for the reflections: surfaces are drawn without");
+            return;
+        }
+    }
+    Flatten(*rt);
+    Flatten(*ds);
+    ctx_->CopyResource(mirror_c_.Get(), rt->res.Get());
+    ctx_->CopyResource(mirror_z_.Get(), ds->res.Get());
+    mirror_kept_ = presents_;
 }
 
 void D3D11Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
@@ -2189,7 +2385,17 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         }
         return;
     }
-    if (flags & kClearMirror) return;
+    if (flags & kClearMirror) {
+        if (count == kMirrorRects && rects) {
+            // a new frame's view: the one before becomes the last
+            if (mirror_v_[0].sent != presents_) mirror_v_[1] = mirror_v_[0];
+            mirror_v_[0] = {};
+            std::memcpy(mirror_v_[0].p, rects, sizeof(mirror_v_[0].p));
+            mirror_v_[0].sent = presents_;
+            mirror_ok_ = false;
+        }
+        return;
+    }
     if (flags & kClearOcclusion) {
         if (count == kOcclusionRects && rects) {
             float p[4 * kOcclusionRects];
@@ -2298,6 +2504,7 @@ void D3D11Backend::DepthOfFieldStep(const State& s, uint32_t flags) {
     if (dof_stage_ == 0) {
         if (draws >= kWorldDraws) {
             dof_stage_ = 1;
+            MirrorKeep(s);
             // (not when the last frame went on to the gun's end, where this frame's copy is then made: one a frame)
             if (!hdr_scene_late_) HdrKeep(s);
         }
