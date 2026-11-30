@@ -56,6 +56,8 @@ constexpr VkFormat kSwapFormat = VK_FORMAT_B8G8R8A8_UNORM;
 // the HDR setting's frame before PQ: more than 8 bits, and a format every device can draw into
 constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr VkFormat kDepthVk = VK_FORMAT_D32_SFLOAT_S8_UINT;  // kDepthFormat
+constexpr VkFormat kSunDepthVk = VK_FORMAT_D16_UNORM;        // the shadow picture's depth (d3d::SunShadows)
+constexpr uint32_t kSunSize = 4096;                          // the most texels across it
 constexpr VkImageLayout kAttachment = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
 constexpr VkImageLayout kReadOnly = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
 constexpr VkImageLayout kCopySource = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -399,7 +401,13 @@ struct Target : TargetBase {
     Image ms;
     uint32_t ms_seen = 0;
     bool boosted = false;  // made larger than the render scale makes it (g_boost)
+    bool sun = false;      // the depth kept beside the shadow picture (d3d::SunShadows)
 };
+
+// the title's shadow picture: a colour target of the size it names for g_boost, made larger or not
+bool ShadowPicture(const Target& t) {
+    return !t.depth && !t.sun && t.gw && t.gw == t.gh && t.gw == g_boost_size.load(std::memory_order_relaxed);
+}
 
 struct Tex {
     Image img;
@@ -695,6 +703,10 @@ private:
         uint32_t stencil;
     };
     void Occlusion(const State& s, const float p[4 * kOcclusionRects]);
+    Target* SunDepth(Target& rt, bool clear = false);
+    bool MakeSunDepth(Target& t, const Target& rt);
+    void SunBegin();
+    void DropSunDepth();
     void DepthOfFieldStep(const State& s, uint32_t flags);
     void GunBlur(const State& s, float amount);
     void DepthOfField(const State& s, float amount);
@@ -818,6 +830,23 @@ private:
     // SMAA (app::Settings::smaa): its edges, its blend weights and the blended frame, and its two lookups
     Image smaa_[kSmaaTargets];
     Image ao_[kAoTargets];
+    // The shadow picture's depth (d3d::SunShadows), as the Direct3D 12 renderer keeps it. sun_w_: the one the world
+    // reads. sun_k_: the kept part of what does not move, one copied under what moves (sun_k_[sun_kept_i_]) and one
+    // being made by the frames that draw that part, which takes its place when a frame asks for it by its number.
+    Target sun_w_, sun_k_[2];
+    int sun_kept_i_ = 0;
+    int sun_k_id_[2] = {-1, -1};  // the part each holds (d3d::SunPicture::id), -1 none
+    bool sun_kept_ = false;       // a frame was made from the kept part, logged once
+    float sun_[4 * 5] = {};       // DrawConstants::sun
+    int sun_keep_ = kSunWhole, sun_id_ = 0;  // d3d::SunPicture's, this frame
+    bool sun_on_ = false;         // sent this frame
+    bool sun_begun_ = false;      // this frame's picture was started: cleared, or brought from the kept part
+    bool sun_drawn_ = false;      // a picture was cleared or drawn with its depth this frame
+    bool sun_works_ = false;      // one was, in some frame
+    bool sun_failed_ = false;     // no depth target, or its shaders did not compile: the picture's alpha as before
+    bool sun_shade_failed_ = false;  // the ambient occlusion's pass that reads it did not compile: the plain one
+    float sun_view_[4 * kSunViewRects] = {};  // d3d::SunOcclusion's
+    bool sun_view_on_ = false;
     Image smaa_lut_[2];
 
     // gpu::g_screenshot: the window's picture copied to the CPU's side by the frame that drew it, saved once the GPU
@@ -963,7 +992,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);
     boost_set_ = g_boost.load(std::memory_order_relaxed);
-    // the shadow picture's depth (d3d::SunShadows) is Direct3D 12's so far: the title keeps to the picture's alpha
+    // (said again at each Present, once a picture was drawn with its depth)
     g_sun_depth_ok.store(false, std::memory_order_relaxed);
     texturedumper::Update();
     LOGR("vulkan: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
@@ -1014,6 +1043,7 @@ VulkanBackend::~VulkanBackend() {
         for (Image& i : out_) DestroyImage(i);
         for (Image* i : {&out_frame_, &out_mix_, &hdr_scene_}) DestroyImage(*i);
         for (Image& i : smaa_) DestroyImage(i);
+        for (Target* t : {&sun_w_, &sun_k_[0], &sun_k_[1]}) DestroyImage(t->img);
         for (Image& i : ao_) DestroyImage(i);
         for (Image& i : smaa_lut_) DestroyImage(i);
         DestroyBuffer(shot_.picture);
@@ -1349,7 +1379,8 @@ bool VulkanBackend::InitUi() {
 
 bool VulkanBackend::CreateImage(const ImageDesc& d, Image& out) {
     out = {};
-    bool depth = d.format == kDepthVk;
+    bool depth = d.format == kDepthVk || d.format == kSunDepthVk;
+    bool stencil = d.format == kDepthVk;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.flags = d.cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
     ci.imageType = d.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
@@ -1370,7 +1401,8 @@ bool VulkanBackend::CreateImage(const ImageDesc& d, Image& out) {
     bool bound = memory_.Allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false, out.mem) &&
                  vkBindImageMemory(device_, out.image, out.mem.memory, out.mem.offset) == VK_SUCCESS;
     out.format = d.format;
-    out.aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    out.aspect = stencil ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
+                 : depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     out.w = d.w;
     out.h = d.h;
     out.samples = d.samples;
@@ -1641,7 +1673,7 @@ void VulkanBackend::BeginRendering(Image* color, Image* depth, Image* color_ms, 
             da.resolveImageLayout = kAttachment;
         }
         ri.pDepthAttachment = &da;
-        ri.pStencilAttachment = &da;
+        if (depth->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &da;
     }
     vkCmdBeginRendering(Cmd(), &ri);
     open_twin_ = twin;
@@ -1747,7 +1779,7 @@ VkPipeline VulkanBackend::CreateGraphicsPipeline(const PipelineParts& p) {
     };
     stage(VK_SHADER_STAGE_VERTEX_BIT, p.vs);
     if (p.gs) stage(VK_SHADER_STAGE_GEOMETRY_BIT, p.gs);
-    stage(VK_SHADER_STAGE_FRAGMENT_BIT, p.ps);
+    if (p.ps) stage(VK_SHADER_STAGE_FRAGMENT_BIT, p.ps);  // none: depth alone
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = p.topology;
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -1764,7 +1796,8 @@ VkPipeline VulkanBackend::CreateGraphicsPipeline(const PipelineParts& p) {
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = colors;
     ri.pColorAttachmentFormats = &p.color;
-    ri.depthAttachmentFormat = ri.stencilAttachmentFormat = p.depth_format;
+    ri.depthAttachmentFormat = p.depth_format;
+    ri.stencilAttachmentFormat = p.depth_format == kDepthVk ? p.depth_format : VK_FORMAT_UNDEFINED;
     VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
     gi.stageCount = n;
     gi.pStages = stages;
@@ -1993,6 +2026,85 @@ bool VulkanBackend::CreateTargetResource(Target& t) {
     return true;
 }
 
+// The shadow picture's depth (d3d::SunShadows): where a draw into the picture's colour target rt goes while the title
+// asks for it, with no colour. Depth targets of the renderer's own, no larger than kSunSize across (the colour
+// picture is made up to twice that, to be read sharp; a depth compared over a box of texels need not be). The
+// frame's first use starts its picture (SunBegin), and a clear of the picture starts it again. Null while the title
+// does not ask for it this frame, or it could not be made.
+Target* VulkanBackend::SunDepth(Target& rt, bool clear) {
+    if (!sun_on_ || sun_failed_ || !ShadowPicture(rt) || rt.ms.samples > 1) return nullptr;
+    if (!MakeSunDepth(sun_w_, rt) || (sun_keep_ == kSunStill && !MakeSunDepth(sun_k_[1 - sun_kept_i_], rt))) {
+        sun_failed_ = true;
+        LOGE("vulkan: no depth for the shadow picture: its shadows are its silhouettes");
+        return nullptr;
+    }
+    if (clear || !sun_begun_) SunBegin();
+    return sun_keep_ == kSunStill ? &sun_k_[1 - sun_kept_i_] : &sun_w_;
+}
+
+// t as the picture rt's depth, made if it is not or the picture has another size; false if it could not be
+bool VulkanBackend::MakeSunDepth(Target& t, const Target& rt) {
+    uint32_t w = std::min(rt.w, kSunSize), h = std::min(rt.h, kSunSize);
+    if (t.img.image && t.w == w && t.h == h) return true;
+    if (t.img.image) DropSunDepth();  // all of them: a kept part of another size is no use
+    t = Target{};
+    t.depth = true;
+    t.sun = true;
+    t.gw = rt.gw, t.gh = rt.gh, t.w = w, t.h = h, t.data = rt.data;
+    // (a kept part is copied from)
+    if (!CreateImage({kSunDepthVk, t.w, t.h, kDepthUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT}, t.img)) {
+        t = Target{};
+        return false;
+    }
+    ClearWhole(t.img, true);
+    if (&t == &sun_w_) LOGR("vulkan: the shadow picture keeps its depth, %ux%u", t.w, t.h);
+    return true;
+}
+
+// This frame's shadow picture started, by what the title said its draws will be (d3d::SunPicture::keep): all of it or
+// only what moves, into the picture the world reads, cleared for all of it and for what moves a copy of the kept part;
+// or what does not move, or a share of it, into the part being made, cleared when its number is new, the picture the
+// world reads left as the last frame had it. The part being made becomes the kept one when a frame asks for it.
+void VulkanBackend::SunBegin() {
+    sun_begun_ = true;
+    sun_drawn_ = true;
+    if (sun_keep_ == kSunStill) {
+        int made = 1 - sun_kept_i_;
+        if (sun_k_id_[made] != sun_id_) {
+            ClearWhole(sun_k_[made].img, true);
+            sun_k_id_[made] = sun_id_;
+        }
+        return;
+    }
+    if (sun_keep_ == kSunMoving) {
+        if (sun_k_id_[sun_kept_i_] != sun_id_ && sun_k_id_[1 - sun_kept_i_] == sun_id_) sun_kept_i_ = 1 - sun_kept_i_;
+        Target& kept = sun_k_[sun_kept_i_];
+        if (kept.img.image && sun_k_id_[sun_kept_i_] == sun_id_) {
+            EndRendering();
+            Transition(kept.img, kCopySource);
+            Transition(sun_w_.img, kCopyDest);
+            VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+            VkImageCopy all{layer, {0, 0, 0}, layer, {0, 0, 0}, {sun_w_.w, sun_w_.h, 1}};
+            vkCmdCopyImage(Cmd(), kept.img.image, kCopySource, sun_w_.img.image, kCopyDest, 1, &all);
+            if (!sun_kept_) sun_kept_ = true, LOGR("vulkan: the shadow picture's still part is kept between frames");
+            return;
+        }
+        g_sun_static_lost.fetch_add(1, std::memory_order_relaxed);  // the title draws that part again
+    }
+    ClearWhole(sun_w_.img, true);
+}
+
+void VulkanBackend::DropSunDepth() {
+    EndRendering();
+    for (Target* t : {&sun_w_, &sun_k_[0], &sun_k_[1]}) {
+        if (!t->img.image) continue;
+        if (bound_ds_ == t) bound_rt_ = bound_ds_ = nullptr;
+        Retire(t->img);
+        *t = Target{};
+    }
+    sun_k_id_[0] = sun_k_id_[1] = -1;
+}
+
 // the most samples up to want that colour, depth and stencil attachments all take
 uint32_t VulkanBackend::Samples(uint32_t want) {
     const VkPhysicalDeviceLimits& l = props_.limits;
@@ -2067,6 +2179,7 @@ void VulkanBackend::ReleaseTargets() {
         Retire(t.ms);
     }
     targets_.clear();
+    DropSunDepth();
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -2178,6 +2291,11 @@ bool VulkanBackend::BindTargets(const State& s) {
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h || rt->ms.samples != ds->ms.samples)) ds = nullptr;
+    if (rt && !ds) {
+        // the shadow picture while its depth is kept: into that alone, no colour
+        ds = SunDepth(*rt);
+        if (ds) rt = nullptr;
+    }
     if (!rt && !ds) return false;
     if (rt) {
         if (LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
@@ -2240,6 +2358,22 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     TexInfo& info = stages.info[stage];
     if (&t == draw_ds_) return VK_NULL_HANDLE;
     bool feedback = &t == draw_rt_;
+    bool sun = sun_on_ && !sun_failed_ && sun_w_.img.image && !feedback && ShadowPicture(t);
+    // Into the shadow picture's depth nothing reads the picture: the level's meshes are drawn into it with it still on
+    // their stages, as the world reads it.
+    if (sun && draw_ds_ && draw_ds_->sun) return VK_NULL_HANDLE;
+    // the shadow picture read by its depth (d3d::SunShadows). Read before anything cleared or drew it this frame (a
+    // frame with nothing to put in it), it is started here: what moved in the last frame is not left in it.
+    if (sun) {
+        if (!sun_begun_ && sun_keep_ != kSunStill) SunBegin();
+        stages.rt[stage] = true;
+        info.kind = kTex2D;
+        info.flags |= kTexTarget | kTexSun;
+        bool light = stage > 0 && stages.view[stage - 1] && stages.info[stage - 1].kind == kTex2D && !stages.rt[stage - 1];
+        if (light) info.flags |= kTexSunLight;
+        Transition(sun_w_.img, kReadOnly);
+        return sun_w_.img.view;
+    }
     stages.rt[stage] = true;
     stages.smooth[stage] = t.boosted;
     info.flags |= kTexTarget;
@@ -2492,6 +2626,21 @@ void VulkanBackend::BuildPipelineKey(const State& s, const Assembled& a, uint64_
     k.msaa = samples > 1 ? samples : 0;
     KeyBlend(s, k);
     if (k.has_ds) KeyDepthStencil(s, a, bound_ds_, k);
+    if (bound_ds_ && bound_ds_->sun) {
+        // into the shadow picture: the nearest to its camera kept whatever the title's depth state, pushed a little
+        // further along the light where a surface slants to it, so it does not shadow itself where it is read
+        constexpr uint32_t kLessEqual = 0x203;  // GL_LEQUAL, as the title's states hold it
+        constexpr int32_t kSunBias = -8;        // 16 bit steps
+        constexpr float kSunSlope = -1.5f;
+        k.sun = 1;
+        k.zen = 1;
+        k.zwrite = 1;
+        k.blend = k.src = k.dst = k.op = k.wmask = 0;  // no colour: one pipeline whatever the title blends by
+        k.zfunc = kLessEqual;
+        k.sten = 0;
+        k.zbias = kSunBias;
+        k.zslope = kSunSlope;
+    }
     KeyRasterizer(s, a, k);
 }
 
@@ -2509,9 +2658,10 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob
 VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps) {
     bool points = k.topo == uint32_t(Topology::Points);
     VkShaderModule vm = EnsureModule(k.vs, vs);
-    VkShaderModule pm = EnsureModule(k.ps, ps);
+    // (no pixel shader for a draw of depth alone, into the shadow picture's)
+    VkShaderModule pm = ps ? EnsureModule(k.ps, ps) : VK_NULL_HANDLE;
     VkShaderModule gm = points ? EnsurePointShader(k.sprite != 0) : VK_NULL_HANDLE;
-    if (!vm || !pm || (points && !gm)) return VK_NULL_HANDLE;
+    if (!vm || (ps && !pm) || (points && !gm)) return VK_NULL_HANDLE;
     // ATTR0 to ATTR15 in register order, as the vertex shaders declare their inputs
     VkVertexInputAttributeDescription attrs[16];
     VkVertexInputBindingDescription binds[16];
@@ -2565,7 +2715,7 @@ VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob
     PipelineParts parts{.vs = vm, .gs = gm, .ps = pm, .input = &input, .topology = TopologyClass(k.topo),
                         .raster = &rs, .depth = &ds, .blend = k.has_rt ? &blend : nullptr,
                         .color = k.has_rt ? Vk(DXGI_FORMAT(k.rtfmt)) : VK_FORMAT_UNDEFINED,
-                        .depth_format = k.has_ds ? kDepthVk : VK_FORMAT_UNDEFINED,
+                        .depth_format = !k.has_ds ? VK_FORMAT_UNDEFINED : k.sun ? kSunDepthVk : kDepthVk,
                         .dynamic = std::span(kDrawDynamic, dynamic), .samples = std::max(k.msaa, 1u)};
     VkPipeline p = CreateGraphicsPipeline(parts);
     if (!p) LOGE("vulkan: pipeline creation failed");
@@ -2594,6 +2744,7 @@ bool VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const
     bool reads_target = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
     float rt_shift = reads_target ? RenderTargetShift(s, sh, TargetScale()) : 0.0f;
     FillTextureConstants(s, stages, rt_shift, c);
+    std::memcpy(c.sun, sun_, sizeof(c.sun));
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
@@ -2710,6 +2861,8 @@ void VulkanBackend::SetTextureViewsAndSamplers(const State& s, const Assembled& 
     for (int i = 0; i < int(kStages); i++) {
         b.views[i] = stages.view[i] ? stages.view[i] : dummy_[stages.info[i].kind].view;
         b.samplers[i] = EnsureSampler(StageSampler(s, i, stages, clamp, fixed, aniso, depth_linear_));
+        // the shadow picture's depth is read texel by texel (a gather): no filter is asked of its format
+        if (stages.info[i].flags & kTexSun) b.samplers[i] = point_;
     }
 }
 
@@ -2791,6 +2944,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // a level's first frame may draw everything once: past the ring every upload would be a buffer of its own
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
     if (!BindTargets(s)) return;
+    // Into the shadow picture's depth. What is blended in with no alpha test is see-through all over (glass, water, a
+    // mark laid on the ground): it casts nothing a depth test would make solid, and is not drawn.
+    bool into_sun = bound_ds_ && bound_ds_->sun;
+    if (into_sun && SimpleState(s, kMBlendEnable) && !SimpleState(s, kMAlphaTestEnable)) return;
+    // And there a pixel shader is run only where it can leave a pixel out (a fence's or a tree's cut-out). The rest is
+    // depth alone, from the vertex shader: no pixel shader, and none of the work on the stages' textures.
+    bool depth_only = into_sun && !bound_rt_ && !Discards(s);
 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
@@ -2799,13 +2959,20 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     EnsureVertexShader(s, a, sh);
 
     // stage textures, then the pixel shader made for them
-    DrawTextures stages;
-    if (!BindStageTexturesAndTargets(s, stages)) return;
-    PixelKey pk = MakePixelKey(s, stages.info);
-    pk.quad = sh.quad;
-    sh.pkey = Hash(&pk, sizeof(pk));
-    EnsurePixelShader(pk, sh);
-    if (!sh.vs_code || !sh.ps_code) return;
+    DrawTextures stages{};
+    PixelKey pk;
+    if (!depth_only) {
+        if (!BindStageTexturesAndTargets(s, stages)) return;
+        pk = MakePixelKey(s, stages.info);
+        pk.quad = sh.quad;
+        sh.pkey = Hash(&pk, sizeof(pk));
+        EnsurePixelShader(pk, sh);
+        if (!sh.ps_code && !sun_failed_ && std::any_of(std::begin(pk.tex), std::end(pk.tex), [](const TexInfo& t) { return t.flags & kTexSun; })) {
+            sun_failed_ = true;  // from the next draw the picture's alpha, as before
+            LOGE("vulkan: the shadow picture's depth test did not compile: its shadows are its silhouettes");
+        }
+    }
+    if (!sh.vs_code || (!sh.ps_code && !depth_only)) return;
 
     // pipeline
     PsoKey k;
@@ -2816,7 +2983,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
 
     // constants, texture views and samplers, then the draw in its targets' instance
     GuestExtent size;
-    SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
+    SurfaceSize(bound_rt_ || into_sun ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
     Bindings b{};
     if (!UploadConstants(s, sh, k, stages, size, c, b)) return;
@@ -2824,9 +2991,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         WriteDrawLine(cap_, s, {prim, count, bound_ds_ ? s.zs.data : 0}, k, c);
         CaptureTextures(s, stages);
         EndDrawLine(cap_, s, a, count, c);
-        CaptureShaders(cap_, s, a, sh, pk);
+        if (!depth_only) CaptureShaders(cap_, s, a, sh, pk);
     }
-    SetTextureViewsAndSamplers(s, a, stages, b);
+    // (depth alone reads no texture: the stand ins)
+    if (!depth_only) SetTextureViewsAndSamplers(s, a, stages, b);
     BeginTargets(bound_rt_, bound_ds_);
     vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     PushBindings(b);
@@ -2972,7 +3140,26 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
                 flags, color, z);
     }
     // not D3DCLEAR values (backend.h): what a title asks of its picture beside the console's own
-    if (flags & (kClearSun | kClearSunView | kClearMirror)) return;
+    if (flags & kClearSun) {
+        if (count == kSunRects && rects) {
+            float p[4 * kSunRects];
+            std::memcpy(p, rects, sizeof(p));
+            std::memcpy(sun_, p, sizeof(sun_));
+            sun_keep_ = int(p[20]);
+            sun_id_ = int(p[21]);
+            sun_on_ = true;
+            sun_begun_ = false;
+        }
+        return;
+    }
+    if (flags & kClearSunView) {
+        if (count == kSunViewRects && rects) {
+            std::memcpy(sun_view_, rects, sizeof(sun_view_));
+            sun_view_on_ = true;
+        }
+        return;
+    }
+    if (flags & kClearMirror) return;
     if (flags & kClearOcclusion) {
         if (count == kOcclusionRects && rects) {
             float p[4 * kOcclusionRects];
@@ -2986,14 +3173,16 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
     std::vector<RECT> rs;
     ClearArgs c{.count = count, .rects = rects, .flags = flags, .color = color, .z = z, .stencil = stencil};
+    // the shadow picture while its depth is kept: that is started in the colour's place (SunBegin), which is not drawn
+    if (rt && SunDepth(*rt, true)) rt = nullptr;
     for (Target* t : {rt, ds}) {
         if (t) ClearTarget(*t, s, c, rs);
     }
 }
 
 // multiplies occlusion from the scene's depth into its colour, p as d3d::Occlusion sends it. The frame's own scene
-// only: views drawn to smaller targets are left. The shade is the same in sun and shade here (d3d::SunOcclusion's
-// part needs the shadow picture)
+// only: views drawn to smaller targets are left. Where the title gave the view's place in the shadow picture
+// (d3d::SunOcclusion) and its depth was drawn this frame, the shade is lighter in the sun.
 void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]) {
     constexpr VkFormat kFormat = VK_FORMAT_R16G16_SFLOAT;  // kAoFormat
     Target* rt = FindTarget(s.rt, false);
@@ -3032,6 +3221,14 @@ void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]
     float c[kAoConstants] = {p[0], p[1], p[2], p[3], p[4] * zr, past, 0, 0,
                              float(rect.left), float(rect.top), w, h, p[7], kAoMaxSpan * h, 0, 0,
                              p[8], p[9], p[10], p[11] > 0 ? p[11] : 1.0f, p[12], p[13], p[14], 0};
+    Target* sun = sun_view_on_ && sun_on_ && sun_begun_ && !sun_failed_ && !sun_shade_failed_ ? &sun_w_ : nullptr;
+    sun_view_on_ = false;  // for this view only (the gun's scene is shaded after it)
+    if (sun) {
+        std::memcpy(c + 24, sun_view_, 12 * sizeof(float));
+        c[36] = std::clamp(sun_view_[12], 0.0f, 1.0f);
+        c[37] = sun_view_[13];
+        c[39] = 1;
+    }
     PassDraw raw{kAoHlsl, "vs", p[6] ? "gtao" : "occlusion", &ao_[0], {&ds->img}, c, kAoConstants};
     raw.scissor = &rect;
     if (!DrawPass(raw)) return;
@@ -3044,6 +3241,20 @@ void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]
     down.shade = true;
     c[kAoStepX] = 0;
     c[kAoStepY] = 1;
+    if (sun) {
+        // the same pass with the scene's depth at t0 and the picture's at t2
+        PassDraw lit = down;
+        lit.hlsl = AoHlsl(true).c_str();
+        lit.ps_entry = "occlusion_apply_sun";
+        lit.src[0] = &ds->img;
+        lit.src[2] = &sun->img;
+        if (DrawPass(lit)) {
+            rt->drawn = true;
+            return;
+        }
+        sun_shade_failed_ = true;  // the plain pass from here on
+        LOGE("vulkan: ambient occlusion cannot read the shadow picture's depth: it shades the same in sun and shade");
+    }
     if (DrawPass(down)) rt->drawn = true;
 }
 
@@ -3792,6 +4003,14 @@ void VulkanBackend::Present(const Surface& front) {
     if (hold_.drew) hdr_scene_live_ = hdr_scene_kept_ == presents_;
     hdr_scene_late_ = dof_stage_ == 2;
     hold_.drew = false;
+    // the title asks for the picture's depth each frame. It works once a picture was cleared or drawn with its depth,
+    // and from then on (a frame without a picture, a pause, does not take it back) unless something failed
+    if (sun_on_ && sun_drawn_ && !sun_failed_ && !sun_works_) {
+        sun_works_ = true;
+        LOGR("vulkan: shadows from the picture's depth");
+    }
+    g_sun_depth_ok.store(sun_works_ && !sun_failed_, std::memory_order_relaxed);
+    sun_on_ = sun_drawn_ = sun_view_on_ = sun_begun_ = false;
     dof_draws_ = 0;
     dof_stage_ = 0;
     if (ramp_dirty_) UploadGammaRamp();
