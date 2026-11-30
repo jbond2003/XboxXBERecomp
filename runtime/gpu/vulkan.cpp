@@ -26,6 +26,9 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend_common.h"
+#include "gpu/effect_hlsl.h"
+#include "gpu/smaa_shader.h"
+#include "gpu/smaa_textures.h"
 #include "gpu/spirv.h"
 #include "gpu/texture_override.h"
 #include "gpu/texturedumper.h"
@@ -442,6 +445,18 @@ struct PassKey {
     VkColorComponentFlags mask = kAllChannels;
 };
 
+// what DrawPass draws: hlsl's two entry points over all of target, up to three images at t0 to t2, count floats of
+// constants at b1. hlsl is the pass's name too: one pointer for one text
+struct PassDraw {
+    const char* hlsl;
+    const char* vs_entry;
+    const char* ps_entry;
+    Image* target;
+    Image* src[3];
+    const float* constants;
+    size_t count;
+};
+
 // Shrink's settings past the source and the size
 struct ShrinkOptions {
     uint32_t taps = 1;
@@ -593,6 +608,8 @@ private:
     VkPipeline EnsurePassPipeline(const PassKey& k);
     void DrawFullScreen(VkPipeline p, const void* constants, size_t bytes, const VkImageView views[kStages]);
     void Blit(VkImageView src, const float uvrect[4], const BlitOptions& o = {});
+    bool DrawPass(const PassDraw& d);
+    bool CreateLookupImage(Image& img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t bpp, const uint8_t* data);
     void ClearImage(Image& img);
 
     // targets
@@ -656,6 +673,9 @@ private:
         float z;
         uint32_t stencil;
     };
+    void DepthOfFieldStep(const State& s, uint32_t flags);
+    void GunBlur(const State& s, float amount);
+    void DepthOfField(const State& s, float amount);
     void ClearTarget(Target& t, const State& s, const ClearArgs& c, std::vector<RECT>& rs);
     void ClearChannels(Target& t, const float col[4], uint8_t mask, const std::vector<VkClearRect>& cr);
     // Copy's guest lists: count src_rects, dst_points 0 or one per rect
@@ -681,9 +701,13 @@ private:
     bool Acquire(VkSemaphore acquired, uint32_t& index);
     void DrawFrame(Target* t, uint32_t index);
     bool EnsureOutTargets();
-    void DrawHdr10Frame(Target* t, Image& bb, bool shot);
-    void DrawShotFrame(Target* t, Image& bb);
-    void BlitFrame(Target& t);
+    Image* PrepareShownFrame(Target& t);
+    Image* Smaa(Image& src, VkFormat fmt, uint32_t w, uint32_t h);
+    bool EnsureSmaaImages(VkFormat fmt, uint32_t w, uint32_t h);
+    bool DrawSmaaPasses(Image& src, const char* hlsl);
+    void DrawHdr10Frame(Image* shown, Image& bb, bool shot);
+    void DrawShotFrame(Image* shown, Image& bb);
+    void BlitFrame(Image& shown);
     void RenderUi();
     void PresentImage(uint32_t index);
     void ResetFrame();
@@ -752,6 +776,9 @@ private:
     bool hdr_out_ = false;   // the swap chain is HDR10
     float paper_nits_ = kDefaultPaperNits;
     Image out_[2];  // the frame and the panel, each drawn alone before they go out together
+    // SMAA (app::Settings::smaa): its edges, its blend weights and the blended frame, and its two lookups
+    Image smaa_[kSmaaTargets];
+    Image smaa_lut_[2];
 
     // gpu::g_screenshot: the window's picture copied to the CPU's side by the frame that drew it, saved once the GPU
     // is past that frame. On an HDR10 swap chain the frame and the panel apart, put together when saved
@@ -763,6 +790,10 @@ private:
     };
     Shot shot_;
     FrameHold hold_;
+    // DepthOfFieldStep: draws with a depth buffer since the last clear of depth alone, and how far the frame has come
+    // (0 the world, 1 the gun, 2 past the gun)
+    uint32_t dof_draws_ = 0;
+    int dof_stage_ = 0;
 
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     std::vector<Image> swap_images_;
@@ -932,6 +963,8 @@ VulkanBackend::~VulkanBackend() {
         for (Image& d : dummy_) DestroyImage(d);
         DestroyImage(lut_);
         for (Image& i : out_) DestroyImage(i);
+        for (Image& i : smaa_) DestroyImage(i);
+        for (Image& i : smaa_lut_) DestroyImage(i);
         DestroyBuffer(shot_.picture);
         DestroyBuffer(shot_.panel);
         vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
@@ -1746,6 +1779,35 @@ void VulkanBackend::Blit(VkImageView src, const float uvrect[4], const BlitOptio
     DrawFullScreen(p, c, sizeof(c), views);
 }
 
+// false when the pass's pipeline can't be made: nothing is drawn. The images read are made readable first
+bool VulkanBackend::DrawPass(const PassDraw& d) {
+    VkPipeline p = EnsurePassPipeline({d.hlsl, d.vs_entry, d.ps_entry, d.target->format});
+    if (!p) return false;
+    VkImageView views[kStages] = {};
+    for (int i = 0; i < 3; i++) {
+        if (!d.src[i]) continue;
+        Transition(*d.src[i], kReadOnly);
+        views[i] = d.src[i]->view;
+    }
+    SetBlitTarget(*d.target);
+    DrawFullScreen(p, d.constants, d.count * sizeof(float), views);
+    return true;
+}
+
+// an image the passes look values up in, filled from data: rows of w texels, bpp bytes each
+bool VulkanBackend::CreateLookupImage(Image& img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t bpp,
+                                      const uint8_t* data) {
+    uint64_t bytes = uint64_t(w) * h * bpp;
+    Alloc a = Upload(bytes, 16);
+    if (!a.cpu || !CreateImage({fmt, w, h, kTextureUsage}, img)) return false;
+    std::memcpy(a.cpu, data, bytes);
+    UploadTransition(img, kCopyDest);
+    VkBufferImageCopy c{a.offset, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    vkCmdCopyBufferToImage(CurrentFrame().upload, a.buffer, img.image, kCopyDest, 1, &c);
+    UploadTransition(img, kReadOnly);
+    return true;
+}
+
 void VulkanBackend::ClearImage(Image& img) {
     Transition(img, kCopyDest);
     EndRendering();
@@ -2543,6 +2605,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         return;
     }
     PerfScope perf_draw{g_perf.draw};
+    if (s.zs.data) dof_draws_++;
     g_perf.draws++;
     if (cap_.file) CapStep(s.rt);
     if (DepthCopy(s)) return;
@@ -2728,6 +2791,9 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
         fprintf(cap_.file, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_.i++, s.rt.data, s.zs.data,
                 flags, color, z);
     }
+    // not D3DCLEAR values (backend.h): what a title asks of its picture beside the console's own
+    if (flags & (kClearSun | kClearSunView | kClearMirror | kClearOcclusion)) return;
+    DepthOfFieldStep(s, flags);
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
     std::vector<RECT> rs;
@@ -2735,6 +2801,53 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
     for (Target* t : {rt, ds}) {
         if (t) ClearTarget(*t, s, c, rs);
     }
+}
+
+// A title that draws the world, clears depth alone, draws the gun and clears depth again (g_dof's): the clear that
+// ends the gun's scene is where the frame goes out of focus, the gun's depth still there and the HUD not yet drawn.
+void VulkanBackend::DepthOfFieldStep(const State& s, uint32_t flags) {
+    constexpr uint32_t kWorldDraws = 25;  // fewer is not the world's scene
+    if ((flags & kClearTarget) || !(flags & kClearZ) || !s.zs.data) return;
+    uint32_t draws = dof_draws_;
+    dof_draws_ = 0;
+    if (dof_stage_ == 0) {
+        if (draws >= kWorldDraws) dof_stage_ = 1;
+        return;
+    }
+    if (dof_stage_ != 1) return;
+    dof_stage_ = 2;
+    if (!draws) return;
+    // the gun by its own depth first, then the frame around the sight picture
+    float gun = std::clamp(g_gun_blur.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    float around = std::clamp(g_dof.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    if (gun > 0.01f) GunBlur(s, gun);
+    if (around > 0.01f) DepthOfField(s, around);
+}
+
+void VulkanBackend::GunBlur(const State& s, float amount) {
+    constexpr float kRadius = 0.011f;            // the widest blur, of the frame's height
+    constexpr float kNear = 8.0f, kFar = 30.0f;  // near planes away: all of the blur, and none
+    // a title's own end for the gun in hand (g_gun_reach), the start kept in proportion: one steady distance for a
+    // gun, where reading the end off the picture made the blur jump as the gun kicked
+    float end = g_gun_reach.load(std::memory_order_relaxed);
+    end = end > 0 && std::isfinite(end) ? std::clamp(end, 2.0f, 400.0f) : kFar;
+    float start = kNear * end / kFar;
+    Target* rt = EnsureTarget(s.rt, false);
+    Target* ds = EnsureTarget(s.zs, true);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || !Feedback(*rt)) return;
+    const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, start, end};
+    if (DrawPass({kGunBlurHlsl, "vs", "gun_blur", &rt->img, {&rt->fb, &ds->img}, p, 8})) rt->drawn = true;
+}
+
+void VulkanBackend::DepthOfField(const State& s, float amount) {
+    constexpr float kRadius = 0.014f;              // the widest blur, of the frame's height
+    constexpr float kSharp = 0.30f, kWhole = 0.95f;  // half heights from the middle: sharp inside, all of the blur outside
+    Target* rt = EnsureTarget(s.rt, false);
+    if (!rt || !Feedback(*rt)) return;
+    // the frame is shown as a picture of this shape whatever the target's own
+    float aspect = app::ShownShape();
+    const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, aspect, kSharp, kWhole};
+    if (DrawPass({kDofHlsl, "vs", "dof", &rt->img, {&rt->fb}, p, 8})) rt->drawn = true;
 }
 
 // one Blit per rect: for formats or scales that differ
@@ -3033,7 +3146,8 @@ bool VulkanBackend::Acquire(VkSemaphore acquired, uint32_t& index) {
 }
 
 void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
-    if (t) Transition(t->img, kReadOnly);
+    Image* shown = t ? PrepareShownFrame(*t) : nullptr;
+    if (shown) Transition(*shown, kReadOnly);
     Image& bb = swap_images_[index];
     // what the image held is not kept
     bb.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3042,7 +3156,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     if (hdr_out_) {
         // without its targets an HDR10 swap chain image stays black
         if (EnsureOutTargets()) {
-            DrawHdr10Frame(t, bb, shot);
+            DrawHdr10Frame(shown, bb, shot);
         } else {
             ClearImage(bb);
         }
@@ -3050,7 +3164,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
         return;
     }
     if (shot) {
-        DrawShotFrame(t, bb);
+        DrawShotFrame(shown, bb);
         Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         return;
     }
@@ -3059,7 +3173,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     black.clearValue.color.float32[3] = 1;
     VkClearRect all{{{0, 0}, {bb_w_, bb_h_}}, 0, 1};
     vkCmdClearAttachments(Cmd(), 1, &black, 1, &all);
-    if (t) BlitFrame(*t);
+    if (shown) BlitFrame(*shown);
     RenderUi();
     Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
@@ -3076,7 +3190,7 @@ bool VulkanBackend::EnsureOutTargets() {
 
 // gpu::g_screenshot on an SDR swap chain: the window's picture drawn into an image of its own, which a copy for the
 // CPU's side is taken of, and then shown as it is. A swap chain image is not read: the driver need not allow it
-void VulkanBackend::DrawShotFrame(Target* t, Image& bb) {
+void VulkanBackend::DrawShotFrame(Image* shown, Image& bb) {
     Image pic;
     uint64_t bytes = uint64_t(bb_w_) * bb_h_ * 4;
     bool ok = CreateImage({kSwapFormat, bb_w_, bb_h_, kColorUsage}, pic) &&
@@ -3091,7 +3205,7 @@ void VulkanBackend::DrawShotFrame(Target* t, Image& bb) {
     black.clearValue.color.float32[3] = 1;
     VkClearRect all{{{0, 0}, {bb_w_, bb_h_}}, 0, 1};
     vkCmdClearAttachments(Cmd(), 1, &black, 1, &all);
-    if (t) BlitFrame(*t);
+    if (shown) BlitFrame(*shown);
     RenderUi();
     if (ok) {
         CopyToBuffer(pic, shot_.picture, bb_w_, bb_h_);
@@ -3142,12 +3256,12 @@ void VulkanBackend::SaveFrame(const Surface& front, const FrameSave& save) {
 
 // the frame and the panel each into a target of their own, then both into the swap chain image at SDR white; shot: a
 // copy of each is taken for a screenshot (a PNG holds an SDR picture)
-void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb, bool shot) {
+void VulkanBackend::DrawHdr10Frame(Image* shown, Image& bb, bool shot) {
     VkPipeline p = EnsurePassPipeline({kSdrHdr10Hlsl, "vs", "psmain", bb.format});
     if (!p) return;
     for (Image& o : out_) ClearImage(o);
     SetBlitTarget(out_[0]);
-    if (t) BlitFrame(*t);
+    if (shown) BlitFrame(*shown);
     SetBlitTarget(out_[1]);
     RenderUi();
     uint64_t bytes = uint64_t(bb_w_) * bb_h_ * 4;
@@ -3170,11 +3284,67 @@ void VulkanBackend::DrawHdr10Frame(Target* t, Image& bb, bool shot) {
     DrawFullScreen(p, c, sizeof(c), views);
 }
 
-void VulkanBackend::BlitFrame(Target& t) {
+void VulkanBackend::BlitFrame(Image& shown) {
     FramePlace at = PlaceFrame(float(bb_w_), float(bb_h_));
     SetViewport(at.x, at.y, at.w, at.h);
     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
-    Blit(t.img.view, at.uv, {.gamma = gamma_});
+    Blit(shown.view, at.uv, {.gamma = gamma_});
+}
+
+// what the frame shows: the target, SMAA's blend of it when that is on
+Image* VulkanBackend::PrepareShownFrame(Target& t) {
+    if (app::Get().smaa && !g_smaa_off.load(std::memory_order_relaxed)) {
+        if (Image* aa = Smaa(t.img, Vk(t.fmt), t.w, t.h)) return aa;
+    }
+    return &t.img;
+}
+
+// SMAA's blend of src, null when it can't run
+Image* VulkanBackend::Smaa(Image& src, VkFormat fmt, uint32_t w, uint32_t h) {
+    static const std::string hlsl = std::string(kSmaaConfig) + kSmaaHlsl + kSmaaPasses;
+    if (EnsureSmaaImages(fmt, w, h) && DrawSmaaPasses(src, hlsl.c_str())) return &smaa_[2];
+    static bool told = false;  // report level: a release log drops LOG_FIRST's lines
+    if (!told) LOGR("vulkan: SMAA is on but could not run: the frame is shown without it");
+    told = true;
+    return nullptr;
+}
+
+// SMAA's lookups (smaa_textures.h: area 160 x 560 in two channels, search 64 x 16 in one) and its own targets: edges,
+// then blend weights, then the blended frame in the frame's format
+bool VulkanBackend::EnsureSmaaImages(VkFormat fmt, uint32_t w, uint32_t h) {
+    static_assert(sizeof(kSmaaArea) == 160 * 560 * 2);
+    static_assert(sizeof(kSmaaSearch) == 64 * 16);
+    if (!smaa_lut_[1].image) {
+        if (!CreateLookupImage(smaa_lut_[0], VK_FORMAT_R8G8_UNORM, 160, 560, 2, kSmaaArea) ||
+            !CreateLookupImage(smaa_lut_[1], VK_FORMAT_R8_UNORM, 64, 16, 1, kSmaaSearch)) {
+            for (Image& i : smaa_lut_) Retire(i);
+            return false;
+        }
+    }
+    if (smaa_[2].image && smaa_[2].w == w && smaa_[2].h == h && smaa_[2].format == fmt) return true;
+    const VkFormat f[kSmaaTargets] = {VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, fmt};
+    for (Image& i : smaa_) Retire(i);
+    for (int i = 0; i < kSmaaTargets; i++) {
+        if (!CreateImage({f[i], w, h, kColorUsage}, smaa_[i])) {
+            for (Image& made : smaa_) Retire(made);
+            return false;
+        }
+    }
+    LOGR("vulkan: SMAA on, %ux%u", w, h);
+    return true;
+}
+
+// edges, blend weights, then the blend of src into smaa_[2]
+bool VulkanBackend::DrawSmaaPasses(Image& src, const char* hlsl) {
+    const float p[8] = {1.0f / smaa_[2].w, 1.0f / smaa_[2].h, float(smaa_[2].w), float(smaa_[2].h)};
+    // edge detection discards where there is no edge, so the edges start clear each frame
+    ClearImage(smaa_[0]);
+    if (!DrawPass({hlsl, "vs_edges", "smaa_edges", &smaa_[0], {&src}, p, 8})) return false;
+    ClearImage(smaa_[1]);
+    if (!DrawPass({hlsl, "vs_weights", "smaa_weights", &smaa_[1], {&smaa_[0], &smaa_lut_[0], &smaa_lut_[1]}, p, 8})) {
+        return false;
+    }
+    return DrawPass({hlsl, "vs_blend", "smaa_blend", &smaa_[2], {&src, &smaa_[1]}, p, 8});
 }
 
 void VulkanBackend::RenderUi() {
@@ -3256,6 +3426,8 @@ void VulkanBackend::Present(const Surface& front) {
         hold_.shown = t ? t->data : 0;
     }
     hold_.drew = false;
+    dof_draws_ = 0;
+    dof_stage_ = 0;
     if (ramp_dirty_) UploadGammaRamp();
     Frame& f = CurrentFrame();
     uint32_t index = 0;

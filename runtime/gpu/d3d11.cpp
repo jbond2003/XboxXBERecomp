@@ -32,6 +32,9 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend_common.h"
+#include "gpu/effect_hlsl.h"
+#include "gpu/smaa_shader.h"
+#include "gpu/smaa_textures.h"
 #include "gpu/texture_override.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
@@ -191,6 +194,29 @@ struct Pass {
     ComPtr<ID3D11PixelShader> ps;
 };
 
+// a texture the passes draw into and read, or with no rtv one they only read
+struct PassTexture {
+    ComPtr<ID3D11Texture2D> res;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    uint32_t w = 0, h = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+};
+
+// what DrawPass draws: hlsl's two entry points over all of a w x h target, up to three views at t0 to t2, count
+// floats of constants at b1; blend from 0 to 1 blends the result into the target by that much
+struct PassDraw {
+    const char* hlsl;
+    const char* vs_entry;
+    const char* ps_entry;
+    ID3D11RenderTargetView* rtv;
+    uint32_t w, h;
+    ID3D11ShaderResourceView* src[3];
+    const float* constants;
+    size_t count;
+    float blend = -1;
+};
+
 // a draw's shaders, the geometry shader that draws points, and the input layout, null when one failed
 struct Program {
     ComPtr<ID3D11VertexShader> vs;
@@ -268,6 +294,9 @@ private:
     const Pass* EnsurePass(uint64_t key, const char* hlsl, const char* vs_entry, const char* ps_entry);
     void BindPass(const Pass& pass, const void* constants, size_t bytes);
     void Blit(ID3D11ShaderResourceView* src, const float uvrect[4], const BlitOptions& o = {});
+    bool DrawPass(const PassDraw& d);
+    bool EnsurePassTexture(PassTexture& t, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool CreateLookupTexture(PassTexture& t, DXGI_FORMAT fmt, uint32_t w, uint32_t h, uint32_t bpp, const uint8_t* data);
 
     // targets
     uint64_t SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const;
@@ -329,6 +358,9 @@ private:
         float z;
         uint32_t stencil;
     };
+    void DepthOfFieldStep(const State& s, uint32_t flags);
+    void GunBlur(const State& s, float amount);
+    void DepthOfField(const State& s, float amount);
     void ClearTarget(Target& t, const State& s, const ClearArgs& c, std::vector<RECT>& rs);
     void ClearRects(Target& t, const ClearArgs& c, const float col[4], uint8_t mask, const std::vector<RECT>& rs);
     // Copy's guest lists: count src_rects, dst_points 0 or one per rect
@@ -347,7 +379,11 @@ private:
     void ResizeSwap();
     void UploadGammaRamp();
     void DrawFrame(Target* t);
-    void BlitFrame(Target& t);
+    ID3D11ShaderResourceView* PrepareShownFrame(Target& t);
+    ID3D11ShaderResourceView* Smaa(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool EnsureSmaaTextures(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
+    bool DrawSmaaPasses(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h, const char* hlsl);
+    void BlitFrame(ID3D11ShaderResourceView* shown);
     void RenderUi();
     void SaveScreenshot();
     void PollLate();
@@ -400,6 +436,7 @@ private:
     ComPtr<ID3D11DepthStencilState> depth_copy_;   // depth always written
     ComPtr<ID3D11DepthStencilState> clear_depth_[4];  // by kClearZ | kClearStencil
     ComPtr<ID3D11BlendState> over_blend_;
+    ComPtr<ID3D11BlendState> factor_blend_;  // by the blend factor: DrawPass's blend
     ComPtr<ID3D11BlendState> channel_blend_[16];  // by colour write mask
     ComPtr<ID3D11SamplerState> blit_samplers_[4];  // linear at slot 0, point at 1 to 3
     std::unordered_map<uint64_t, Pass> passes_;
@@ -434,6 +471,10 @@ private:
     uint32_t guest_w_ = 640;
     uint32_t guest_h_ = 480;
     float scale_ = 1.0f;
+
+    // SMAA (app::Settings::smaa): its edges, its blend weights and the blended frame, and its two lookups
+    PassTexture smaa_[kSmaaTargets];
+    PassTexture smaa_lut_[2];
 
     ComPtr<ID3D11Texture2D> lut_;
     ComPtr<ID3D11ShaderResourceView> lut_srv_;
@@ -488,6 +529,10 @@ private:
     Assembled asm_;  // kept between draws for its buffers
     uint64_t presents_ = 0;
     FrameHold hold_;
+    // DepthOfFieldStep: draws with a depth buffer since the last clear of depth alone, and how far the frame has come
+    // (0 the world, 1 the gun, 2 past the gun)
+    uint32_t dof_draws_ = 0;
+    int dof_stage_ = 0;
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
     uint64_t fps_n_ = 0;
@@ -636,6 +681,9 @@ void D3D11Backend::CreatePassStates() {
     b.BlendOp = b.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     b.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     dev_->CreateBlendState(&bd, &over_blend_);
+    b.SrcBlend = b.SrcBlendAlpha = D3D11_BLEND_BLEND_FACTOR;
+    b.DestBlend = b.DestBlendAlpha = D3D11_BLEND_INV_BLEND_FACTOR;
+    dev_->CreateBlendState(&bd, &factor_blend_);
     // D3DCLEAR_TARGET_R/G/B/A are bits 4 to 7, Direct3D's write mask has the same order
     for (uint8_t mask = 0; mask < 16; mask++) {
         D3D11_BLEND_DESC cd{};
@@ -758,6 +806,63 @@ void D3D11Backend::Blit(ID3D11ShaderResourceView* src, const float uvrect[4], co
     BindPass(*pass, c, sizeof(c));
     if (o.over) ctx_->OMSetBlendState(over_blend_.Get(), nullptr, 0xFFFFFFFF);
     ctx_->Draw(3, 0);
+}
+
+// false when the pass's shaders can't be made: nothing is drawn. No view stays bound after it, so what was read can
+// be drawn to next
+bool D3D11Backend::DrawPass(const PassDraw& d) {
+    uint64_t key = Hash(d.ps_entry, std::strlen(d.ps_entry), Hash(d.vs_entry, std::strlen(d.vs_entry)));
+    key = Hash(d.hlsl, std::strlen(d.hlsl), key);
+    const Pass* pass = EnsurePass(key, d.hlsl, d.vs_entry, d.ps_entry);
+    if (!pass) return false;
+    ID3D11ShaderResourceView* const none[4] = {};
+    ctx_->PSSetShaderResources(0, 4, none);
+    SetBlitTarget(d.rtv, d.w, d.h);
+    ID3D11ShaderResourceView* const views[4] = {d.src[0], d.src[1], d.src[2], nullptr};
+    ctx_->PSSetShaderResources(0, 4, views);
+    BindPass(*pass, d.constants, d.count * sizeof(float));
+    if (d.blend >= 0) {
+        const float f[4] = {d.blend, d.blend, d.blend, d.blend};
+        ctx_->OMSetBlendState(factor_blend_.Get(), f, 0xFFFFFFFF);
+    }
+    ctx_->Draw(3, 0);
+    ctx_->PSSetShaderResources(0, 4, none);
+    return true;
+}
+
+// t as a fmt target of w x h the passes draw into and read, made when it is not that; false when it can't be
+bool D3D11Backend::EnsurePassTexture(PassTexture& t, DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    if (t.rtv && t.w == w && t.h == h && t.fmt == fmt) return true;
+    t = {};
+    D3D11_TEXTURE2D_DESC td = Texture2DDesc(fmt, w, h);
+    td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+    if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.res)) ||
+        FAILED(dev_->CreateRenderTargetView(t.res.Get(), nullptr, &t.rtv)) ||
+        FAILED(dev_->CreateShaderResourceView(t.res.Get(), nullptr, &t.srv))) {
+        t = {};
+        return false;
+    }
+    t.w = w;
+    t.h = h;
+    t.fmt = fmt;
+    return true;
+}
+
+// a texture the passes look values up in, filled from data: rows of w texels, bpp bytes each
+bool D3D11Backend::CreateLookupTexture(PassTexture& t, DXGI_FORMAT fmt, uint32_t w, uint32_t h, uint32_t bpp,
+                                       const uint8_t* data) {
+    D3D11_TEXTURE2D_DESC td = Texture2DDesc(fmt, w, h);
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    D3D11_SUBRESOURCE_DATA init{data, w * bpp, 0};
+    if (FAILED(dev_->CreateTexture2D(&td, &init, &t.res)) ||
+        FAILED(dev_->CreateShaderResourceView(t.res.Get(), nullptr, &t.srv))) {
+        t = {};
+        return false;
+    }
+    t.w = w;
+    t.h = h;
+    t.fmt = fmt;
+    return true;
 }
 
 // a smaller depth surface laid on the depth buffer's memory is a target of its own
@@ -1515,6 +1620,7 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         return;
     }
     PerfScope perf_draw{g_perf.draw};
+    if (s.zs.data) dof_draws_++;
     g_perf.draws++;
     if (cap_.file) CapStep(s.rt);
     if (DepthCopy(s)) return;
@@ -1731,6 +1837,9 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         fprintf(cap_.file, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_.i++, s.rt.data, s.zs.data,
                 flags, color, z);
     }
+    // not D3DCLEAR values (backend.h): what a title asks of its picture beside the console's own
+    if (flags & (kClearSun | kClearSunView | kClearMirror | kClearOcclusion)) return;
+    DepthOfFieldStep(s, flags);
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
     std::vector<RECT> rs;
@@ -1738,6 +1847,59 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
     for (Target* t : {rt, ds}) {
         if (t) ClearTarget(*t, s, c, rs);
     }
+}
+
+// A title that draws the world, clears depth alone, draws the gun and clears depth again (g_dof's): the clear that
+// ends the gun's scene is where the frame goes out of focus, the gun's depth still there and the HUD not yet drawn.
+void D3D11Backend::DepthOfFieldStep(const State& s, uint32_t flags) {
+    constexpr uint32_t kWorldDraws = 25;  // fewer is not the world's scene
+    if ((flags & kClearTarget) || !(flags & kClearZ) || !s.zs.data) return;
+    uint32_t draws = dof_draws_;
+    dof_draws_ = 0;
+    if (dof_stage_ == 0) {
+        if (draws >= kWorldDraws) dof_stage_ = 1;
+        return;
+    }
+    if (dof_stage_ != 1) return;
+    dof_stage_ = 2;
+    if (!draws) return;
+    // the gun by its own depth first, then the frame around the sight picture
+    float gun = std::clamp(g_gun_blur.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    float around = std::clamp(g_dof.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    if (gun > 0.01f) GunBlur(s, gun);
+    if (around > 0.01f) DepthOfField(s, around);
+}
+
+void D3D11Backend::GunBlur(const State& s, float amount) {
+    constexpr float kRadius = 0.011f;            // the widest blur, of the frame's height
+    constexpr float kNear = 8.0f, kFar = 30.0f;  // near planes away: all of the blur, and none
+    // a title's own end for the gun in hand (g_gun_reach), the start kept in proportion: one steady distance for a
+    // gun, where reading the end off the picture made the blur jump as the gun kicked
+    float end = g_gun_reach.load(std::memory_order_relaxed);
+    end = end > 0 && std::isfinite(end) ? std::clamp(end, 2.0f, 400.0f) : kFar;
+    float start = kNear * end / kFar;
+    Target* rt = EnsureTarget(s.rt, false);
+    Target* ds = EnsureTarget(s.zs, true);
+    if (!rt || !ds || rt->w != ds->w || rt->h != ds->h) return;
+    ID3D11ShaderResourceView* colour = Feedback(*rt);
+    if (!colour) return;
+    const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, start, end};
+    if (DrawPass({kGunBlurHlsl, "vs", "gun_blur", rt->rtv.Get(), rt->w, rt->h, {colour, ds->srv.Get()}, p, 8})) {
+        rt->drawn = true;
+    }
+}
+
+void D3D11Backend::DepthOfField(const State& s, float amount) {
+    constexpr float kRadius = 0.014f;              // the widest blur, of the frame's height
+    constexpr float kSharp = 0.30f, kWhole = 0.95f;  // half heights from the middle: sharp inside, all of the blur outside
+    Target* rt = EnsureTarget(s.rt, false);
+    if (!rt) return;
+    ID3D11ShaderResourceView* colour = Feedback(*rt);
+    if (!colour) return;
+    // the frame is shown as a picture of this shape whatever the target's own
+    float aspect = app::ShownShape();
+    const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, aspect, kSharp, kWhole};
+    if (DrawPass({kDofHlsl, "vs", "dof", rt->rtv.Get(), rt->w, rt->h, {colour}, p, 8})) rt->drawn = true;
 }
 
 // one Blit per rect: for formats or scales that differ
@@ -1889,13 +2051,71 @@ void D3D11Backend::UploadGammaRamp() {
     ctx_->UpdateSubresource(lut_.Get(), 0, nullptr, bgra, kRampBytes, 0);
 }
 
-void D3D11Backend::BlitFrame(Target& t) {
+void D3D11Backend::BlitFrame(ID3D11ShaderResourceView* shown) {
     FramePlace at = PlaceFrame(float(bb_w_), float(bb_h_));
     D3D11_VIEWPORT vp{at.x, at.y, at.w, at.h, 0, 1};
     D3D11_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetScissorRects(1, &scissor);
-    Blit(t.srv.Get(), at.uv, {.gamma = gamma_});
+    Blit(shown, at.uv, {.gamma = gamma_});
+}
+
+// what the frame shows: the target, SMAA's blend of it when that is on
+ID3D11ShaderResourceView* D3D11Backend::PrepareShownFrame(Target& t) {
+    if (app::Get().smaa && !g_smaa_off.load(std::memory_order_relaxed)) {
+        if (ID3D11ShaderResourceView* aa = Smaa(t.srv.Get(), t.fmt, t.w, t.h)) return aa;
+    }
+    return t.srv.Get();
+}
+
+// SMAA's blend of src, null when it can't run
+ID3D11ShaderResourceView* D3D11Backend::Smaa(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    static const std::string hlsl = std::string(kSmaaConfig) + kSmaaHlsl + kSmaaPasses;
+    if (EnsureSmaaTextures(fmt, w, h) && DrawSmaaPasses(src, w, h, hlsl.c_str())) return smaa_[2].srv.Get();
+    static bool told = false;  // report level: a release log drops LOG_FIRST's lines
+    if (!told) LOGR("d3d11: SMAA is on but could not run: the frame is shown without it");
+    told = true;
+    return nullptr;
+}
+
+// SMAA's lookups (smaa_textures.h: area 160 x 560 in two channels, search 64 x 16 in one) and its own targets: edges,
+// then blend weights, then the blended frame in the frame's format
+bool D3D11Backend::EnsureSmaaTextures(DXGI_FORMAT fmt, uint32_t w, uint32_t h) {
+    constexpr DXGI_FORMAT kEdgeFormat = DXGI_FORMAT_R8G8_UNORM, kWeightFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    static_assert(sizeof(kSmaaArea) == 160 * 560 * 2);
+    static_assert(sizeof(kSmaaSearch) == 64 * 16);
+    if (!smaa_lut_[1].srv) {
+        if (!CreateLookupTexture(smaa_lut_[0], DXGI_FORMAT_R8G8_UNORM, 160, 560, 2, kSmaaArea) ||
+            !CreateLookupTexture(smaa_lut_[1], DXGI_FORMAT_R8_UNORM, 64, 16, 1, kSmaaSearch)) {
+            smaa_lut_[0] = smaa_lut_[1] = {};
+            return false;
+        }
+    }
+    bool made = !smaa_[2].rtv || smaa_[2].w != w || smaa_[2].h != h || smaa_[2].fmt != fmt;
+    const DXGI_FORMAT f[kSmaaTargets] = {kEdgeFormat, kWeightFormat, fmt};
+    for (int i = 0; i < kSmaaTargets; i++) {
+        if (!EnsurePassTexture(smaa_[i], f[i], w, h)) {
+            for (PassTexture& t : smaa_) t = {};
+            return false;
+        }
+    }
+    if (made) LOGR("d3d11: SMAA on, %ux%u", w, h);
+    return true;
+}
+
+// edges, blend weights, then the blend of src into smaa_[2]
+bool D3D11Backend::DrawSmaaPasses(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h, const char* hlsl) {
+    // edge detection discards where there is no edge, so the edges start clear each frame
+    const float clear[4] = {};
+    const float p[8] = {1.0f / w, 1.0f / h, float(w), float(h)};
+    ctx_->ClearRenderTargetView(smaa_[0].rtv.Get(), clear);
+    if (!DrawPass({hlsl, "vs_edges", "smaa_edges", smaa_[0].rtv.Get(), w, h, {src}, p, 8})) return false;
+    ctx_->ClearRenderTargetView(smaa_[1].rtv.Get(), clear);
+    if (!DrawPass({hlsl, "vs_weights", "smaa_weights", smaa_[1].rtv.Get(), w, h,
+                   {smaa_[0].srv.Get(), smaa_lut_[0].srv.Get(), smaa_lut_[1].srv.Get()}, p, 8})) {
+        return false;
+    }
+    return DrawPass({hlsl, "vs_blend", "smaa_blend", smaa_[2].rtv.Get(), w, h, {src, smaa_[1].srv.Get()}, p, 8});
 }
 
 void D3D11Backend::RenderUi() {
@@ -1909,12 +2129,13 @@ void D3D11Backend::RenderUi() {
 }
 
 void D3D11Backend::DrawFrame(Target* t) {
+    ID3D11ShaderResourceView* shown = t ? PrepareShownFrame(*t) : nullptr;
     float black[4] = {0, 0, 0, 1};
     ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
     ID3D11RenderTargetView* bb = bb_rtv_.Get();
     ctx_->OMSetRenderTargets(1, &bb, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
-    if (t) BlitFrame(*t);
+    if (shown) BlitFrame(shown);
     RenderUi();
     if (g_screenshot.exchange(false)) SaveScreenshot();
     constants_held_ = false;
@@ -1991,6 +2212,8 @@ void D3D11Backend::Present(const Surface& front) {
         hold_.shown = t ? t->data : 0;
     }
     hold_.drew = false;
+    dof_draws_ = 0;
+    dof_stage_ = 0;
     if (ramp_dirty_) UploadGammaRamp();
     DrawFrame(t);
     bool vsync = app::Get().vsync;
