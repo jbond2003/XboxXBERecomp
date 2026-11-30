@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <vector>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <cmath>
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -210,6 +212,15 @@ struct DrawBinds {
     uint32_t samplers = UINT32_MAX;
 };
 
+// A full screen pass's pipeline as the list of them keeps it for the next session (D3D12Backend::WarmStart): its key
+// in blit_psos_, its shaders by Compile's hash, and its description without the pointers.
+struct PassRecord {
+    uint64_t key;
+    uint64_t vs;
+    uint64_t ps;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
+};
+
 class D3D12Backend final : public Backend, public Context {
 public:
     ~D3D12Backend() override;
@@ -340,7 +351,13 @@ private:
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
     ID3D12PipelineState* EnsurePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
     void FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
-    void ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, bool sprite);
+    ID3DBlob* PointShader(bool sprite);
+    static void ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, ID3DBlob* gs);
+    bool MakePassPipeline(uint64_t key, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, uint64_t vs, uint64_t ps,
+                          ComPtr<ID3D12PipelineState>& pso);
+    void WarmStart();
+    void WarmRun();
+    void WarmTake();
     float TargetScale() const;  // host pixels per console pixel of the bound target
     uint8_t* UploadVertexConstants(const State& s);
     void UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
@@ -540,6 +557,44 @@ private:
     std::unordered_map<uint64_t, ComPtr<ID3DBlob>> blobs_;
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos_;
+    // Pipelines of earlier sessions. A pipeline is made the first time a draw or a pass needs it, which is a hitch in
+    // the middle of play. So what each one made is made of is kept in a list beside the compiled shaders (pso_list_
+    // the draws', pass_list_ the passes'; the hashes of what they hold in pso_listed_ and pass_listed_), and the next
+    // session makes the lists' pipelines again on threads of its own from its start (WarmStart), while the title
+    // shows its first screens. warm_keys_ and warm_passes_ are fixed while the threads run; what they make and the
+    // shaders they read reach psos_, warm_pass_ and blobs_ at Present (WarmTake).
+    struct Warmed {
+        uint64_t h;  // the key's hash as psos_ has it, or a pass's as warm_pass_ has it
+        bool pass;
+        ComPtr<ID3D12PipelineState> pso;
+        uint64_t vs, ps;
+        ComPtr<ID3DBlob> vs_code, ps_code;
+    };
+    std::vector<PsoKey> warm_keys_;
+    std::vector<PassRecord> warm_passes_;
+    ComPtr<ID3DBlob> warm_gs_[2];  // the points' geometry shaders, plain and sprite, when a key draws points
+    std::vector<std::thread> warm_threads_;
+    std::mutex warm_lock_;
+    std::vector<Warmed> warm_done_;                              // under warm_lock_
+    std::unordered_map<uint64_t, ComPtr<ID3DBlob>> warm_blobs_;  // under warm_lock_: the shaders read so far
+    std::atomic<uint32_t> warm_next_{0};
+    std::atomic<uint32_t> warm_running_{0};  // threads still at work
+    std::atomic<bool> warm_stop_{false};
+    std::chrono::steady_clock::time_point warm_from_;
+    uint32_t warm_count_ = 0;  // pipelines in the lists as the session found them
+    uint32_t warm_made_ = 0;
+    bool warm_on_ = false;  // threads were started and their work is not all taken yet
+    // the passes' pipelines made by the threads, by PassHash, until the pass that needs one takes it
+    std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> warm_pass_;
+    FILE* pso_list_ = nullptr;
+    FILE* pass_list_ = nullptr;
+    std::unordered_set<uint64_t> pso_listed_;
+    std::unordered_set<uint64_t> pass_listed_;
+    bool lists_dirty_ = false;  // records written since the last flush
+    // what had to be made in the middle of the frames all the same, for the log: compiled shaders and pipelines
+    uint32_t new_shaders_ = 0;
+    uint32_t new_psos_ = 0;
+    uint64_t new_told_ = 0;  // presents_ when the log last had them
     std::unordered_map<uint64_t, uint32_t> samplers_;
     uint32_t smp_used_ = 0;
     std::unordered_map<uint64_t, Target> targets_;
@@ -728,6 +783,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     if (!CreateRootSignature()) return false;
     CreateFrames();
     CreateGammaLut();
+    WarmStart();
     ready_ = ImGui_ImplDX12_Init(dev_.Get(), kFrames, DXGI_FORMAT_B8G8R8A8_UNORM, ui_heap_.Get(),
                                  ui_heap_->GetCPUDescriptorHandleForHeapStart(),
                                  ui_heap_->GetGPUDescriptorHandleForHeapStart());
@@ -739,6 +795,11 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
 
 // another renderer may take the window next: the GPU finishes and ImGui lets go first
 D3D12Backend::~D3D12Backend() {
+    // (the threads that make the lists' pipelines use the device)
+    warm_stop_.store(true);
+    for (std::thread& t : warm_threads_) t.join();
+    if (pso_list_) std::fclose(pso_list_);
+    if (pass_list_) std::fclose(pass_list_);
     if (ready_) {
         Flush();
         std::lock_guard lock(app::UiLock());
@@ -1276,12 +1337,13 @@ bool D3D12Backend::BindTargets(const State& s) {
 
 // DepthPass's pipeline, kept in blit_psos_: writes depth only, always passing; null when it can't be made
 ID3D12PipelineState* D3D12Backend::EnsureDepthCopyPipeline(bool ms, uint32_t samples) {
-    auto& pso = blit_psos_[~(uint64_t(ms) | uint64_t(samples) << 1)];
+    uint64_t key = ~(uint64_t(ms) | uint64_t(samples) << 1);
+    auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
     std::string hlsl = std::string(ms ? "#define MS\n" : "") + kDepthHlsl;
-    uint64_t h;
-    ID3DBlob* vs = Compile(hlsl, "vs", "vs_5_0", h);
-    ID3DBlob* ps = Compile(hlsl, "psmain", "ps_5_0", h);
+    uint64_t vh, ph;
+    ID3DBlob* vs = Compile(hlsl, "vs", "vs_5_0", vh);
+    ID3DBlob* ps = Compile(hlsl, "psmain", "ps_5_0", ph);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
     p.pRootSignature = root_.Get();
@@ -1297,7 +1359,7 @@ ID3D12PipelineState* D3D12Backend::EnsureDepthCopyPipeline(bool ms, uint32_t sam
     p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     p.DSVFormat = kDepthFormat;
     p.SampleDesc.Count = samples;
-    if (FAILED(dev_->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pso)))) return nullptr;
+    if (!MakePassPipeline(key, p, vh, ph, pso)) return nullptr;
     return pso.Get();
 }
 
@@ -1484,6 +1546,58 @@ bool LoadCachedShader(uint64_t hash, ComPtr<ID3DBlob>& code) {
     return ok;
 }
 
+// The lists of the pipelines made from those shaders (D3D12Backend::WarmStart), in the same folder: records one after
+// another behind a header that tells whether they are this build's (the record's size, and the cache's version).
+constexpr uint32_t kPipelineListMagic = 0x314F5350;  // "PSO1": the draws' pipelines, a PsoKey each
+constexpr uint32_t kPassListMagic = 0x31534150;      // "PAS1": the passes' pipelines, a PassRecord each
+constexpr size_t kPipelineListMax = 32768;           // records in a list: no more are kept
+
+struct PipelineListHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t record_size;
+    uint32_t pad;
+};
+
+uint64_t PassHash(uint64_t key, uint64_t vs, uint64_t ps) {
+    const uint64_t id[3] = {key, vs, ps};
+    return Hash(id, sizeof(id));
+}
+
+// A list's records as earlier sessions left them, and the list opened for this session's to follow; null when it is
+// full or can't be opened. A list of another build is started again.
+template <typename T>
+FILE* OpenPipelineList(const char* what, uint32_t magic, std::vector<T>& records) {
+    char name[48];
+    std::snprintf(name, sizeof(name), "%s_%u.bin", what, kShaderCacheVersion);
+    std::filesystem::path path = app::ExeDir() / "shader_cache" / name;
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const PipelineListHeader want{magic, kShaderCacheVersion, uint32_t(sizeof(T)), 0};
+    bool keep = false;
+    if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+        PipelineListHeader got{};
+        keep = std::fread(&got, 1, sizeof(got), f) == sizeof(got) && !std::memcmp(&got, &want, sizeof(want));
+        uintmax_t read = sizeof(got);
+        T r;
+        while (keep && records.size() < kPipelineListMax && std::fread(&r, 1, sizeof(r), f) == sizeof(r)) {
+            read += sizeof(r);
+            records.push_back(r);
+        }
+        std::fclose(f);
+        if (records.size() >= kPipelineListMax) return nullptr;
+        // a record cut short by a session that ended while writing it: dropped, so the next lands whole
+        uintmax_t size = keep ? std::filesystem::file_size(path, ec) : 0;
+        if (keep && !ec && size != read) std::filesystem::resize_file(path, read, ec);
+    }
+    FILE* f = _wfopen(path.c_str(), keep ? L"ab" : L"wb");
+    if (f && !keep) {
+        std::fwrite(&want, sizeof(want), 1, f);
+        std::fflush(f);
+    }
+    return f;
+}
+
 void SaveCachedShader(uint64_t hash, ID3DBlob* code) {
     std::error_code ec;
     std::filesystem::path path = ShaderCachePath(hash);
@@ -1516,6 +1630,7 @@ ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const
         return code.Get();
     }
     g_perf.shaders++;
+    new_shaders_++;
     HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, profile,
                             D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
     if (FAILED(hr)) {
@@ -1549,11 +1664,12 @@ D3D12_GRAPHICS_PIPELINE_STATE_DESC D3D12Backend::FullScreenPipelineDesc(ID3DBlob
 }
 
 ID3D12PipelineState* D3D12Backend::EnsureBlitPipeline(DXGI_FORMAT rtv, bool over, uint32_t samples) {
-    auto& pso = blit_psos_[uint64_t(rtv) | uint64_t(over) << 32 | uint64_t(samples) << 40];
+    uint64_t key = uint64_t(rtv) | uint64_t(over) << 32 | uint64_t(samples) << 40;
+    auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
-    uint64_t h;
-    ID3DBlob* vs = Compile(kBlitHlsl, "vs", "vs_5_0", h);
-    ID3DBlob* ps = Compile(kBlitHlsl, "psmain", "ps_5_0", h);
+    uint64_t vh, ph;
+    ID3DBlob* vs = Compile(kBlitHlsl, "vs", "vs_5_0", vh);
+    ID3DBlob* ps = Compile(kBlitHlsl, "psmain", "ps_5_0", ph);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, rtv, samples);
     if (over) {
         auto& blend = d.BlendState.RenderTarget[0];
@@ -1565,7 +1681,7 @@ ID3D12PipelineState* D3D12Backend::EnsureBlitPipeline(DXGI_FORMAT rtv, bool over
         blend.DestBlendAlpha = D3D12_BLEND_ONE;
         blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     }
-    dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
+    MakePassPipeline(key, d, vh, ph, pso);
     return pso.Get();
 }
 
@@ -1576,11 +1692,12 @@ ID3D12PipelineState* D3D12Backend::EnsurePassPipeline(const char* hlsl, const ch
     uint64_t source_seed = Hash(hlsl, std::strlen(hlsl), seed);
     uint64_t entry_seed = Hash(entry, std::strlen(entry), source_seed);
     bool own_vs = std::strcmp(vs_entry, "vs") != 0;  // the usual one keeps the key it always had
-    auto& pso = blit_psos_[own_vs ? Hash(vs_entry, std::strlen(vs_entry), entry_seed) : entry_seed];
+    uint64_t key = own_vs ? Hash(vs_entry, std::strlen(vs_entry), entry_seed) : entry_seed;
+    auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
-    uint64_t h;
-    ID3DBlob* vs = Compile(hlsl, vs_entry, "vs_5_0", h);
-    ID3DBlob* ps = Compile(hlsl, entry, "ps_5_0", h);
+    uint64_t vh, ph;
+    ID3DBlob* vs = Compile(hlsl, vs_entry, "vs_5_0", vh);
+    ID3DBlob* ps = Compile(hlsl, entry, "ps_5_0", ph);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, rtv, samples);
     if (blend >= 0) {
@@ -1590,7 +1707,7 @@ ID3D12PipelineState* D3D12Backend::EnsurePassPipeline(const char* hlsl, const ch
         b.DestBlend = b.DestBlendAlpha = D3D12_BLEND_INV_BLEND_FACTOR;
         b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     }
-    if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
+    if (!MakePassPipeline(key, d, vh, ph, pso)) return nullptr;
     return pso.Get();
 }
 
@@ -1756,9 +1873,12 @@ void D3D12Backend::FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps,
 
 // a point is drawn as its whole console pixel, or a sprite as its square, by a geometry shader, solid, front facing
 // and never culled
-void D3D12Backend::ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, bool sprite) {
+ID3DBlob* D3D12Backend::PointShader(bool sprite) {
     uint64_t hash;
-    ID3DBlob* gs = Compile(sprite ? SpriteHlsl() : PointHlsl(), "main", "gs_5_0", hash);
+    return Compile(sprite ? SpriteHlsl() : PointHlsl(), "main", "gs_5_0", hash);
+}
+
+void D3D12Backend::ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, ID3DBlob* gs) {
     if (!gs) return;
     d.GS = {gs->GetBufferPointer(), gs->GetBufferSize()};
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -1781,12 +1901,173 @@ ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PsoKey& k, ID3DBlob* vs,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
     d.InputLayout = {el, n};
     FillPipelineDesc(k, vs, ps, d);
-    if (k.topo == uint32_t(Topology::Points)) ExpandPoints(d, k.sprite);
+    if (k.topo == uint32_t(Topology::Points)) ExpandPoints(d, PointShader(k.sprite != 0));
     ComPtr<ID3D12PipelineState> pso;
     g_perf.psos++;
+    new_psos_++;
     if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) LOGE("d3d12: pipeline creation failed");
     psos_[h] = pso;
+    // kept for the next session's start
+    if (pso && pso_list_ && pso_listed_.size() < kPipelineListMax && pso_listed_.insert(h).second) {
+        std::fwrite(&k, sizeof(k), 1, pso_list_);
+        lists_dirty_ = true;
+    }
     return pso.Get();
+}
+
+// A pass's pipeline for the description, its shaders by Compile's hashes: the one the session's start made of the
+// same key and shaders (the shaders are asked too: a key need not tell a build's shader from the last build's), or a
+// new one, kept in the list for the next session's start. False when it can't be made.
+bool D3D12Backend::MakePassPipeline(uint64_t key, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, uint64_t vs,
+                                    uint64_t ps, ComPtr<ID3D12PipelineState>& pso) {
+    uint64_t h = PassHash(key, vs, ps);
+    auto it = warm_pass_.find(h);
+    if (it != warm_pass_.end()) {
+        pso = it->second;
+        return true;
+    }
+    new_psos_++;
+    if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return false;
+    if (pass_list_ && pass_listed_.size() < kPipelineListMax && pass_listed_.insert(h).second) {
+        PassRecord r{};
+        r.key = key;
+        r.vs = vs;
+        r.ps = ps;
+        r.d = d;
+        r.d.pRootSignature = nullptr;
+        r.d.VS = {};
+        r.d.PS = {};
+        std::fwrite(&r, sizeof(r), 1, pass_list_);
+        lists_dirty_ = true;
+    }
+    return true;
+}
+
+// The lists of pipelines are read, and threads are started that make them. Read once, at the start: what this
+// session adds is for the next one.
+void D3D12Backend::WarmStart() {
+    if (pso_list_ || pass_list_ || warm_on_) return;
+    pso_list_ = OpenPipelineList("pipelines", kPipelineListMagic, warm_keys_);
+    pass_list_ = OpenPipelineList("passes", kPassListMagic, warm_passes_);
+    // (a list holds a pipeline once, unless two sessions wrote it at the same time)
+    std::erase_if(warm_keys_, [this](const PsoKey& k) { return !pso_listed_.insert(Hash(&k, sizeof(k))).second; });
+    std::erase_if(warm_passes_,
+                  [this](const PassRecord& r) { return !pass_listed_.insert(PassHash(r.key, r.vs, r.ps)).second; });
+    warm_count_ = uint32_t(warm_keys_.size() + warm_passes_.size());
+    if (!warm_count_) return;
+    for (const PsoKey& k : warm_keys_) {
+        if (k.topo != uint32_t(Topology::Points)) continue;
+        ComPtr<ID3DBlob>& gs = warm_gs_[k.sprite != 0];
+        if (!gs) gs = PointShader(k.sprite != 0);
+    }
+    // half the processor's threads, four at most: the title is starting on the others
+    uint32_t threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+    warm_running_.store(threads);
+    warm_from_ = std::chrono::steady_clock::now();
+    warm_on_ = true;
+    LOGR("d3d12: %u pipelines from earlier sessions are being made ready on %u threads", warm_count_, threads);
+    for (uint32_t i = 0; i < threads; i++) warm_threads_.emplace_back([this] { WarmRun(); });
+}
+
+// one of the threads: the next pipeline not yet taken, its shaders from the cache, made
+void D3D12Backend::WarmRun() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    auto shader = [this](uint64_t hash) {
+        {
+            std::lock_guard lock(warm_lock_);
+            auto it = warm_blobs_.find(hash);
+            if (it != warm_blobs_.end()) return it->second;
+        }
+        ComPtr<ID3DBlob> code;
+        LoadCachedShader(hash, code);
+        std::lock_guard lock(warm_lock_);
+        return warm_blobs_.try_emplace(hash, code).first->second;
+    };
+    while (!warm_stop_.load()) {
+        uint32_t i = warm_next_.fetch_add(1);
+        if (i >= warm_count_) break;
+        Warmed w;
+        w.pass = i >= warm_keys_.size();
+        D3D12_INPUT_ELEMENT_DESC el[16];
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        if (w.pass) {
+            const PassRecord& r = warm_passes_[i - warm_keys_.size()];
+            w.h = PassHash(r.key, r.vs, r.ps);
+            w.vs = r.vs;
+            w.ps = r.ps;
+            w.vs_code = shader(r.vs);
+            w.ps_code = shader(r.ps);
+            // its shaders are gone from the cache: left to the pass that needs it
+            if (!w.vs_code || !w.ps_code) continue;
+            // (whatever a pointer's place in the file holds, only these are set)
+            d = r.d;
+            d.pRootSignature = root_.Get();
+            d.VS = {w.vs_code->GetBufferPointer(), w.vs_code->GetBufferSize()};
+            d.PS = {w.ps_code->GetBufferPointer(), w.ps_code->GetBufferSize()};
+            d.DS = d.HS = d.GS = {};
+            d.StreamOutput = {};
+            d.InputLayout = {};
+            d.CachedPSO = {};
+        } else {
+            const PsoKey& k = warm_keys_[i];
+            w.h = Hash(&k, sizeof(k));
+            w.vs = k.vs;
+            w.ps = k.ps;
+            w.vs_code = shader(k.vs);
+            if (k.ps) w.ps_code = shader(k.ps);  // (none: depth alone)
+            if (!w.vs_code || (k.ps && !w.ps_code)) continue;
+            bool points = k.topo == uint32_t(Topology::Points);
+            ID3DBlob* gs = points ? warm_gs_[k.sprite != 0].Get() : nullptr;
+            if (points && !gs) continue;
+            d.InputLayout = {el, FillInputLayout(k, el)};
+            FillPipelineDesc(k, w.vs_code.Get(), w.ps_code.Get(), d);
+            if (points) ExpandPoints(d, gs);
+        }
+        if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&w.pso)))) continue;
+        std::lock_guard lock(warm_lock_);
+        warm_done_.push_back(std::move(w));
+    }
+    warm_running_.fetch_sub(1);
+}
+
+// Present: what the threads have made since the last one becomes the draws' and the passes', unless one was made
+// for a draw meanwhile
+void D3D12Backend::WarmTake() {
+    if (lists_dirty_) {
+        if (pso_list_) std::fflush(pso_list_);
+        if (pass_list_) std::fflush(pass_list_);
+        lists_dirty_ = false;
+    }
+    // what the lists did not have, every ten seconds or so of frames while there is any
+    constexpr uint64_t kTellEvery = 600;
+    if ((new_shaders_ || new_psos_) && presents_ - new_told_ >= kTellEvery) {
+        LOGR("d3d12: %u shaders compiled and %u pipelines made during the frames (kept for the next start)", new_shaders_,
+             new_psos_);
+        new_shaders_ = new_psos_ = 0;
+        new_told_ = presents_;
+    }
+    if (!warm_on_) return;
+    // (asked before the taking: threads that have ended have handed over all they made)
+    bool ended = warm_running_.load() == 0;
+    std::vector<Warmed> done;
+    {
+        std::lock_guard lock(warm_lock_);
+        done.swap(warm_done_);
+    }
+    for (Warmed& w : done) {
+        if (w.pass ? warm_pass_.try_emplace(w.h, w.pso).second : psos_.try_emplace(w.h, w.pso).second) warm_made_++;
+        blobs_.try_emplace(w.vs, w.vs_code);
+        if (w.ps) blobs_.try_emplace(w.ps, w.ps_code);
+    }
+    if (!ended) return;
+    for (std::thread& t : warm_threads_) t.join();
+    warm_threads_.clear();
+    warm_blobs_.clear();
+    warm_keys_ = {};
+    warm_passes_ = {};
+    warm_on_ = false;
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_from_).count();
+    LOGR("d3d12: %u of %u pipelines from earlier sessions ready after %.1f s", warm_made_, warm_count_, secs);
 }
 
 ID3D12Resource* D3D12Backend::BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
@@ -2772,15 +3053,16 @@ void D3D12Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
 // ClearChannels' pipeline for the target format and channel mask, kept in blit_psos_; null when it can't be made
 ID3D12PipelineState* D3D12Backend::EnsureClearPipeline(DXGI_FORMAT rtv, uint8_t mask, uint32_t samples) {
     uint64_t seed = uint64_t(rtv) << 8 | mask | uint64_t(samples) << 40;
-    auto& pso = blit_psos_[Hash(kClearHlsl, std::strlen(kClearHlsl), seed)];
+    uint64_t key = Hash(kClearHlsl, std::strlen(kClearHlsl), seed);
+    auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
-    uint64_t h;
-    ID3DBlob* vs = Compile(kClearHlsl, "vs", "vs_5_0", h);
-    ID3DBlob* ps = Compile(kClearHlsl, "psmain", "ps_5_0", h);
+    uint64_t vh, ph;
+    ID3DBlob* vs = Compile(kClearHlsl, "vs", "vs_5_0", vh);
+    ID3DBlob* ps = Compile(kClearHlsl, "psmain", "ps_5_0", ph);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, rtv, samples);
     d.BlendState.RenderTarget[0].RenderTargetWriteMask = mask;
-    if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
+    if (!MakePassPipeline(key, d, vh, ph, pso)) return nullptr;
     return pso.Get();
 }
 
@@ -2896,11 +3178,12 @@ bool D3D12Backend::EnsureOcclusionTargets(uint32_t w, uint32_t h) {
 
 ID3D12PipelineState* D3D12Backend::EnsureOcclusionPipeline(const AoPass& a) {
     uint64_t bits = uint64_t(a.out) | uint64_t(a.blend) << 32 | uint64_t(a.samples) << 40;
-    auto& pso = blit_psos_[Hash(a.entry, std::strlen(a.entry), Hash(kAoHlsl, std::strlen(kAoHlsl), bits))];
+    uint64_t key = Hash(a.entry, std::strlen(a.entry), Hash(kAoHlsl, std::strlen(kAoHlsl), bits));
+    auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
-    uint64_t h;
-    ID3DBlob* vs = Compile(kAoHlsl, "vs", "vs_5_0", h);
-    ID3DBlob* ps = Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", h);
+    uint64_t vh, ph;
+    ID3DBlob* vs = Compile(kAoHlsl, "vs", "vs_5_0", vh);
+    ID3DBlob* ps = Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", ph);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, a.out, a.samples);
     if (a.blend) {
@@ -2914,7 +3197,7 @@ ID3D12PipelineState* D3D12Backend::EnsureOcclusionPipeline(const AoPass& a) {
         b.BlendOp = D3D12_BLEND_OP_ADD;
         b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
     }
-    if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) return nullptr;
+    if (!MakePassPipeline(key, d, vh, ph, pso)) return nullptr;
     return pso.Get();
 }
 
@@ -3732,6 +4015,7 @@ void D3D12Backend::Present(const Surface& front) {
     frame_++;
     ReleaseOldTextures();
     ResetFrame();
+    WarmTake();
     CountFps();
     if (diag::Perf()) LogPerf();
     ApplySettings();
