@@ -47,6 +47,8 @@ namespace gpu {
 namespace {
 
 constexpr UINT kSwapBuffers = 3;
+// HDR10 output (app::Settings::hdr): the frame before PQ
+constexpr DXGI_FORMAT kOutFrameFormat = DXGI_FORMAT_R16G16B16A16_UNORM;
 constexpr int kLateCopies = 3;           // copies in flight per surface locked without a wait
 constexpr uint64_t kStaleFrames = 8;     // frames a target may go unused and still be read back
 constexpr UINT kRingBytes = 64u << 20;   // vertices and indices between wraps
@@ -381,13 +383,19 @@ private:
     void FinishCapture(const Surface& front);
     void SaveFrame(const Surface& front, const FrameSave& save);
     void ResizeSwap();
+    bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
+    void UpdateHdrDisplay();
+    void DropHdrTargets();
+    bool DrawHdrFrame(Target* t, ID3D11ShaderResourceView* shown, bool shot);
+    void SaveHdrScreenshot(PassTexture& frame);
+    void HdrKeep(const State& s);
     void UploadGammaRamp();
     void DrawFrame(Target* t);
     ID3D11ShaderResourceView* PrepareShownFrame(Target& t);
     ID3D11ShaderResourceView* Smaa(ID3D11ShaderResourceView* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     bool EnsureSmaaTextures(DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     bool DrawSmaaPasses(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h, const char* hlsl);
-    void BlitFrame(ID3D11ShaderResourceView* shown);
+    void BlitFrame(ID3D11ShaderResourceView* shown, bool alpha = false);
     void RenderUi();
     void SaveScreenshot();
     void PollLate();
@@ -481,6 +489,26 @@ private:
     PassTexture smaa_[kSmaaTargets];
     PassTexture smaa_lut_[2];
     PassTexture ao_[kAoTargets];
+    // HDR10 output (app::Settings::hdr), as Direct3D 12's: the display the window is on and what it tells, what the
+    // swap chain was asked for and gives
+    ComPtr<IDXGIFactory4> hdr_factory_;  // asks the displays: made anew when they change
+    HMONITOR hdr_mon_ = nullptr;
+    bool hdr_display_ = false;
+    bool hdr_want_ = false;
+    bool hdr_out_ = false;
+    bool hdr_failed_ = false;  // its targets or its shader could not be made: SDR until the setting is switched again
+    bool hdr_front_ = false;   // the window was the one in front at the last present
+    bool hdr_told_ = false;    // the log has what the display tells
+    uint64_t hdr_asked_ = 0;   // presents_ when the display was last asked
+    float hdr_display_peak_ = 0;  // nits, 0 when the display does not tell
+    float hdr_sdr_white_ = kDefaultPaperNits;
+    // the frame before PQ and the panel, the window's size; what tells the 3D scene from what is drawn over it, the
+    // frame's size; the 3D scene before anything is drawn over it, kept at the depth of field's steps
+    PassTexture out_frame_, out_panel_, out_mix_;
+    PassTexture hdr_scene_;
+    uint64_t hdr_scene_kept_ = UINT64_MAX;  // presents_ of the frame it is of
+    bool hdr_scene_live_ = false;  // the frame being shown is that frame
+    bool hdr_scene_late_ = false;  // the last frame had a gun's scene and its end: this frame's copy waits for that
 
     ComPtr<ID3D11Texture2D> lut_;
     ComPtr<ID3D11ShaderResourceView> lut_srv_;
@@ -1933,17 +1961,23 @@ void D3D11Backend::DepthOfFieldStep(const State& s, uint32_t flags) {
     uint32_t draws = dof_draws_;
     dof_draws_ = 0;
     if (dof_stage_ == 0) {
-        if (draws >= kWorldDraws) dof_stage_ = 1;
+        if (draws >= kWorldDraws) {
+            dof_stage_ = 1;
+            // (not when the last frame went on to the gun's end, where this frame's copy is then made: one a frame)
+            if (!hdr_scene_late_) HdrKeep(s);
+        }
         return;
     }
     if (dof_stage_ != 1) return;
     dof_stage_ = 2;
-    if (!draws) return;
-    // the gun by its own depth first, then the frame around the sight picture
-    float gun = std::clamp(g_gun_blur.load(std::memory_order_relaxed), 0.0f, 1.0f);
-    float around = std::clamp(g_dof.load(std::memory_order_relaxed), 0.0f, 1.0f);
-    if (gun > 0.01f) GunBlur(s, gun);
-    if (around > 0.01f) DepthOfField(s, around);
+    if (draws) {
+        // the gun by its own depth first, then the frame around the sight picture
+        float gun = std::clamp(g_gun_blur.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        float around = std::clamp(g_dof.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        if (gun > 0.01f) GunBlur(s, gun);
+        if (around > 0.01f) DepthOfField(s, around);
+    }
+    HdrKeep(s);
 }
 
 void D3D11Backend::GunBlur(const State& s, float amount) {
@@ -2096,14 +2130,33 @@ void D3D11Backend::ResizeSwap() {
     GetClientRect(hwnd, &rc);
     uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
     uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
-    if (w == bb_w_ && h == bb_h_) return;
+    // HDR10 when the setting is on and the window's display has Windows HDR on: the back buffers change their format
+    // as they change their size, so the setting and the display can change while the game runs
+    const app::Settings& set = app::Get();
+    if (!set.hdr) hdr_failed_ = false;  // switched off and on again is another try
+    bool hdr = hdr_display_ && set.hdr && !hdr_failed_;
+    if (w == bb_w_ && h == bb_h_ && hdr == hdr_want_) return;
     // the context lets go of the back buffer first
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     bb_rtv_.Reset();
     ctx_->Flush();
-    UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
-    if (FAILED(swap_->ResizeBuffers(kSwapBuffers, w, h, kBgra, flags))) LOGE("d3d11: back buffers not resized");
+    bool was = hdr_out_;
+    hdr_want_ = hdr;
+    hdr_out_ = hdr && ResizeBackBuffers(w, h, kHdr10Format, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if (!hdr_out_) {
+        UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        if (FAILED(swap_->ResizeBuffers(kSwapBuffers, w, h, kBgra, flags))) LOGE("d3d11: back buffers not resized");
+        // (a swap chain that never left SDR is not told anything: it is as it always was)
+        ComPtr<IDXGISwapChain3> swap3;
+        if ((was || hdr) && SUCCEEDED(swap_.As(&swap3))) swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    }
+    if (hdr && !hdr_out_) LOGR("d3d11: HDR is on but the swap chain can't show HDR10: the picture is the SDR one");
+    if (hdr_out_ != was) {
+        LOGR("d3d11: HDR10 output %s", hdr_out_ ? "on" : "off");
+        if (!hdr_out_) DropHdrTargets();
+    }
+    app::g_hdr_out.store(hdr_out_, std::memory_order_relaxed);
     CreateBackBufferView();
     bb_w_ = w;
     bb_h_ = h;
@@ -2127,13 +2180,77 @@ void D3D11Backend::UploadGammaRamp() {
     ctx_->UpdateSubresource(lut_.Get(), 0, nullptr, bgra, kRampBytes, 0);
 }
 
-void D3D11Backend::BlitFrame(ID3D11ShaderResourceView* shown) {
+// false when the swap chain can't present in that colour space
+bool D3D11Backend::ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
+    ComPtr<IDXGISwapChain3> swap3;
+    if (FAILED(swap_.As(&swap3))) return false;
+    UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    if (FAILED(swap_->ResizeBuffers(kSwapBuffers, w, h, fmt, flags))) return false;
+    UINT support = 0;
+    swap3->CheckColorSpaceSupport(space, &support);
+    if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) return false;
+    return SUCCEEDED(swap3->SetColorSpace1(space));
+}
+
+void D3D11Backend::DropHdrTargets() {
+    out_frame_ = out_panel_ = out_mix_ = hdr_scene_ = {};
+    hdr_scene_kept_ = UINT64_MAX;
+    hdr_scene_live_ = false;
+}
+
+// What the window's display tells: whether Windows has HDR on for it, its peak, and Windows' SDR content brightness.
+// Asked again when the window is on another display or the displays changed (a factory made before Windows HDR was
+// switched no longer tells, hence the new one), and the brightness when the window comes back to the front, which is
+// when its slider in Windows' settings may have been moved.
+void D3D11Backend::UpdateHdrDisplay() {
+    HWND hwnd = static_cast<HWND>(app::Window());
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    bool front = GetForegroundWindow() == hwnd;
+    bool back = front && !hdr_front_;
+    hdr_front_ = front;
+    bool current = hdr_factory_ && hdr_factory_->IsCurrent();
+    // (a factory that cannot be made anew is not asked for every frame)
+    constexpr uint64_t kAskAgain = 60;
+    if (mon == hdr_mon_ && (current || presents_ - hdr_asked_ < kAskAgain)) {
+        if (back && hdr_display_) {
+            hdr_sdr_white_ = SdrWhiteNits(mon);
+            app::g_hdr_sdr_white.store(hdr_sdr_white_, std::memory_order_relaxed);
+        }
+        return;
+    }
+    hdr_mon_ = mon;
+    hdr_asked_ = presents_;
+    ComPtr<IDXGIFactory4> fresh;
+    if (!current && SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&fresh)))) hdr_factory_ = fresh;
+    DXGI_OUTPUT_DESC1 desc{};
+    bool found = hdr_factory_ && FindOutput(hdr_factory_.Get(), mon, desc);
+    bool was = hdr_display_;
+    float peak = hdr_display_peak_;
+    hdr_display_ = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    hdr_display_peak_ = found && desc.MaxLuminance > 0 && desc.MaxLuminance <= kMaxDisplayPeak ? desc.MaxLuminance : 0;
+    hdr_sdr_white_ = hdr_display_ ? SdrWhiteNits(mon) : kDefaultPaperNits;
+    app::g_hdr_display.store(hdr_display_, std::memory_order_relaxed);
+    app::g_hdr_display_peak.store(hdr_display_peak_, std::memory_order_relaxed);
+    app::g_hdr_sdr_white.store(hdr_sdr_white_, std::memory_order_relaxed);
+    if (hdr_told_ && was == hdr_display_ && peak == hdr_display_peak_) return;
+    hdr_told_ = true;
+    if (hdr_display_) {
+        LOGR("d3d11: the display has HDR on, peak %.0f nits%s, SDR content brightness %.0f nits; the HDR setting is %s",
+             hdr_display_peak_ > 0 ? hdr_display_peak_ : kDefaultPeakNits, hdr_display_peak_ > 0 ? "" : " (not told)",
+             hdr_sdr_white_, app::Get().hdr ? "on" : "off");
+    } else {
+        LOGR("d3d11: the display has HDR off%s", found ? "" : " (no output found for the window)");
+    }
+}
+
+// alpha: the frame's own alpha is written, else 1
+void D3D11Backend::BlitFrame(ID3D11ShaderResourceView* shown, bool alpha) {
     FramePlace at = PlaceFrame(float(bb_w_), float(bb_h_));
     D3D11_VIEWPORT vp{at.x, at.y, at.w, at.h, 0, 1};
     D3D11_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetScissorRects(1, &scissor);
-    Blit(shown, at.uv, {.gamma = gamma_});
+    Blit(shown, at.uv, {.gamma = gamma_, .alpha = alpha});
 }
 
 // what the frame shows: the target, SMAA's blend of it when that is on
@@ -2208,6 +2325,16 @@ void D3D11Backend::DrawFrame(Target* t) {
     ID3D11ShaderResourceView* shown = t ? PrepareShownFrame(*t) : nullptr;
     float black[4] = {0, 0, 0, 1};
     ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
+    if (hdr_out_) {
+        // the SDR passes do not fit an HDR10 back buffer: when its own cannot be made this frame stays black, and
+        // the next one is an SDR frame again (ResizeSwap)
+        if (!DrawHdrFrame(t, shown, g_screenshot.exchange(false))) {
+            hdr_failed_ = true;
+            LOGR("d3d11: the HDR picture could not be drawn: back to the SDR one");
+        }
+        constants_held_ = false;
+        return;
+    }
     ID3D11RenderTargetView* bb = bb_rtv_.Get();
     ctx_->OMSetRenderTargets(1, &bb, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
@@ -2218,6 +2345,92 @@ void D3D11Backend::DrawFrame(Target* t) {
 }
 
 // gpu::g_screenshot: the back buffer as it is about to be shown
+// The frame and the panel into targets of their own, then both into the back buffer as HDR10. Where the frame still
+// is the 3D scene kept by HdrKeep, its highlights are stretched towards the peak; what was drawn over the scene since
+// (the HUD), a frame with no scene (a menu, a movie, a loading screen) and the panel are at paper white.
+bool D3D11Backend::DrawHdrFrame(Target* t, ID3D11ShaderResourceView* shown, bool shot) {
+    constexpr float kSame = 2.0f / 255, kSoft = 14.0f / 255;  // hdr_mix's: still the scene, and no longer
+    if (!EnsurePassTexture(out_frame_, kOutFrameFormat, bb_w_, bb_h_) ||
+        !EnsurePassTexture(out_panel_, kBgra, bb_w_, bb_h_)) {
+        LOGE("d3d11: no %ux%u target for the HDR picture", bb_w_, bb_h_);
+        return false;
+    }
+    bool mixed = false;
+    if (t && shown && hdr_scene_live_ && hdr_scene_.srv && hdr_scene_.w == t->w && hdr_scene_.h == t->h &&
+        EnsurePassTexture(out_mix_, kBgra, t->w, t->h)) {
+        const float p[8] = {kSame, kSoft, float(t->w), float(t->h)};
+        mixed = DrawPass({kHdrHlsl, "vs", "hdr_mix", out_mix_.rtv.Get(), t->w, t->h, {shown, hdr_scene_.srv.Get()},
+                          p, 8});
+        if (mixed) shown = out_mix_.srv.Get();
+    }
+    const float clear[4] = {};
+    ctx_->ClearRenderTargetView(out_frame_.rtv.Get(), clear);
+    ctx_->ClearRenderTargetView(out_panel_.rtv.Get(), clear);
+    ID3D11RenderTargetView* frame = out_frame_.rtv.Get();
+    ctx_->OMSetRenderTargets(1, &frame, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    // (without hdr_mix's alpha the blit writes 1: all of the frame is at paper white)
+    if (shown) BlitFrame(shown, mixed);
+    // a PNG holds an SDR picture: the frame as an SDR window shows it, the panel put over it when it is saved
+    PassTexture sdr;
+    if (shot && EnsurePassTexture(sdr, kBgra, bb_w_, bb_h_)) {
+        ctx_->ClearRenderTargetView(sdr.rtv.Get(), clear);
+        ID3D11RenderTargetView* to = sdr.rtv.Get();
+        ctx_->OMSetRenderTargets(1, &to, nullptr);
+        if (shown) BlitFrame(shown);
+    }
+    ID3D11RenderTargetView* panel = out_panel_.rtv.Get();
+    ctx_->OMSetRenderTargets(1, &panel, nullptr);
+    RenderUi();
+    // paper white: the setting, else Windows' SDR content brightness; the peak: the setting, else the display's own
+    HdrLevels l = HdrSettingLevels(hdr_sdr_white_, hdr_display_peak_);
+    const float p[8] = {l.paper, l.peak, l.power, 0};
+    bool drawn = DrawPass({kHdrHlsl, "vs", "hdr10", bb_rtv_.Get(), bb_w_, bb_h_,
+                           {out_frame_.srv.Get(), out_panel_.srv.Get()}, p, 8});
+    if (shot) SaveHdrScreenshot(sdr);
+    return drawn;
+}
+
+// gpu::g_screenshot while the output is HDR10: the frame as DrawHdrFrame drew it for an SDR window, and the panel,
+// its colour multiplied by its alpha already, over it
+void D3D11Backend::SaveHdrScreenshot(PassTexture& frame) {
+    std::vector<uint8_t> px, panel;
+    if (!bb_w_ || !bb_h_ || !frame.res || !ReadBack(frame.res.Get(), bb_w_, bb_h_, px) ||
+        !ReadBack(out_panel_.res.Get(), bb_w_, bb_h_, panel)) {
+        LOGW("d3d11: no picture of the window for a screenshot");
+        return;
+    }
+    for (size_t i = 0, n = px.size(); i + 3 < n; i += 4) {
+        uint32_t rest = 255 - panel[i + 3];
+        for (int c = 0; c < 3; c++) {
+            px[i + c] = uint8_t(std::min<uint32_t>(panel[i + c] + (px[i + c] * rest + 127) / 255, 255));
+        }
+    }
+    SaveWindowPicture(px, bb_w_, bb_h_);
+}
+
+// HDR10 output: the 3D scene is done, the world or the world and the gun (s its targets), and nothing is drawn over
+// it yet. A copy is kept for the frame's end, where what has changed since is the HUD (DrawHdrFrame).
+void D3D11Backend::HdrKeep(const State& s) {
+    if (!hdr_out_) return;
+    Target* rt = FindTarget(s.rt, false);
+    if (!rt) return;
+    if (!hdr_scene_.srv || hdr_scene_.w != rt->w || hdr_scene_.h != rt->h || hdr_scene_.fmt != rt->fmt) {
+        hdr_scene_ = {};
+        D3D11_TEXTURE2D_DESC td = Texture2DDesc(rt->fmt, rt->w, rt->h);
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &hdr_scene_.res)) ||
+            FAILED(dev_->CreateShaderResourceView(hdr_scene_.res.Get(), nullptr, &hdr_scene_.srv))) {
+            hdr_scene_ = {};
+            return;
+        }
+        hdr_scene_.w = rt->w;
+        hdr_scene_.h = rt->h;
+        hdr_scene_.fmt = rt->fmt;
+    }
+    ctx_->CopyResource(hdr_scene_.res.Get(), rt->res.Get());
+    hdr_scene_kept_ = presents_;
+}
+
 void D3D11Backend::SaveScreenshot() {
     ComPtr<ID3D11Texture2D> back;
     std::vector<uint8_t> px;
@@ -2275,6 +2488,7 @@ void D3D11Backend::Present(const Surface& front) {
         StartCapture(cap_);
     }
     if (auto save = TakeFrameSave()) SaveFrame(front, *save);
+    UpdateHdrDisplay();
     ResizeSwap();
     // HoldFrame: the picture drawn last is shown until the title draws again
     Target* t = nullptr;
@@ -2287,6 +2501,9 @@ void D3D11Backend::Present(const Surface& front) {
         if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
         hold_.shown = t ? t->data : 0;
     }
+    // the scene kept for the HDR picture is this frame's when the title drew it; a frame shown again keeps what it had
+    if (hold_.drew) hdr_scene_live_ = hdr_scene_kept_ == presents_;
+    hdr_scene_late_ = dof_stage_ == 2;
     hold_.drew = false;
     dof_draws_ = 0;
     dof_stage_ = 0;
