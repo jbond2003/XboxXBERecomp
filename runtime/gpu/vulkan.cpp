@@ -721,6 +721,7 @@ private:
     VkPipeline MakePipeline(const PsoKey& k, VkShaderModule vm, VkShaderModule pm, VkShaderModule gm);
     VkPipeline MakePassPipeline(const PassRecord& r, VkShaderModule vm, VkShaderModule pm);
     void WarmStart();
+    void AskPassShaders();
     void WarmRun();
     void WarmTake(bool end = false);
     bool CanWait(const State& s, const Assembled& a, bool into_sun) const;
@@ -982,6 +983,7 @@ private:
         uint64_t h;  // the key's hash as pipelines_ has it, or a pass's record's
         bool pass = false;
         bool late = false;      // asked by a draw of this session (LatePipeline): none when it can't be made
+        bool only = false;      // with late: the shader vs alone, no pipeline was asked (AskPassShaders)
         uint32_t compiled = 0;  // and the shaders compiled for it
         VkPipeline pipeline = VK_NULL_HANDLE;
         uint64_t vs, ps;
@@ -995,6 +997,7 @@ private:
     struct LateJob {
         PsoKey k;
         uint64_t h = 0;
+        bool only = false;  // no pipeline: the shader vs alone (AskPassShaders)
         ComPtr<ID3DBlob> vs_code, ps_code;   // the shaders there are
         std::shared_ptr<LateShader> vs, ps;  // and those to compile
         VkShaderModule gs = VK_NULL_HANDLE;  // points: the renderer's, there for the session
@@ -2926,11 +2929,13 @@ void VulkanBackend::ListPipeline(uint64_t h, const PsoKey& k) {
 
 // A draw that can be left out of some frames while other threads make its shaders and its pipeline: one of the world,
 // tested against a depth buffer, which the title draws again every frame. What is laid over the screen untested (a
-// menu, a loading picture, a copy into a texture) may be drawn once and looked at for long: it is made at once. So is
-// what goes into the shadow picture's depth, which a title may draw once and have kept (d3d::SunKeep).
+// menu, a loading picture, a copy into a texture) may be drawn once and looked at for long: it is made at once.
+// What goes into the shadow picture's depth can wait too: a part of it that a title has kept between frames
+// (d3d::SunKeep) lacks what was left out until the title draws that part again, so one that keeps a part is to draw it
+// again from time to time.
 bool VulkanBackend::CanWait(const State& s, const Assembled& a, bool into_sun) const {
     if (warm_threads_.empty() || !g_late_shaders.load(std::memory_order_relaxed)) return false;
-    return bound_ds_ && s.rs[kRsZEnable] && !into_sun && !a.pretransformed && !cap_.file;
+    return bound_ds_ && (s.rs[kRsZEnable] || into_sun) && !a.pretransformed && !cap_.file;
 }
 
 // EnsurePipeline for a draw that can wait: the pipeline there is, or none while the threads make it, of the draw's
@@ -2973,10 +2978,18 @@ VkPipeline VulkanBackend::LatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* 
 void VulkanBackend::MakeLate(LateJob& job) {
     Warmed w;
     w.late = true;
+    w.only = job.only;
     w.h = job.h;
     w.vs = job.k.vs;
     w.ps = job.k.ps;
     bool compiled = false;
+    if (job.only) {
+        w.vs_code = LateCode(*job.vs, compiled);
+        w.compiled = compiled;
+        std::lock_guard lock(warm_lock_);
+        warm_done_.push_back(std::move(w));
+        return;
+    }
     w.vs_code = job.vs ? LateCode(*job.vs, compiled) : job.vs_code;
     w.compiled += compiled;
     compiled = false;
@@ -3027,8 +3040,58 @@ void VulkanBackend::WarmStart() {
     if (warm_on_) {
         LOGR("vulkan: %u pipelines from earlier sessions are being made ready on %u threads", warm_count_, threads);
     }
+    AskPassShaders();
     // (with no list too: the threads stay for what the draws ask, LatePipeline)
     for (uint32_t i = 0; i < threads; i++) warm_threads_.emplace_back([this] { WarmRun(); });
+}
+
+// SMAA's three passes: the preset, the reference shader, the passes' entry points
+const std::string& SmaaHlsl() {
+    static const std::string hlsl = std::string(kSmaaConfig) + kSmaaHlsl + kSmaaPasses;
+    return hlsl;
+}
+
+// The shaders of the passes and of what else is made from fixed source, every one a setting or a scene can bring in:
+// asked of the threads before they start. Where no session has compiled one (the first on a PC, or a build with new
+// ones) it is compiled then, and not in the frame that first uses it: the first aim with depth of field, the first
+// water. Compile takes it from them, or waits for the one being compiled.
+void VulkanBackend::AskPassShaders() {
+    struct Source {
+        std::string hlsl;
+        const char* entry;
+        const char* profile;
+    };
+    const char* vs = "vs_6_0";
+    const char* ps = "ps_6_0";
+    const Source sources[] = {
+        {kBlitHlsl, "vs", vs}, {kBlitHlsl, "psmain", ps}, {kDepthHlsl, "vs", vs}, {kDepthHlsl, "psmain", ps},
+        {kClearHlsl, "vs", vs}, {kClearHlsl, "psmain", ps},
+        {kAoHlsl, "vs", vs}, {kAoHlsl, "occlusion", ps}, {kAoHlsl, "gtao", ps},
+        {kAoHlsl, "occlusion_blur", ps}, {kAoHlsl, "occlusion_apply", ps},
+        {AoHlsl(true), "vs", vs}, {AoHlsl(true), "occlusion_apply_sun", ps},
+        {kGunBlurHlsl, "vs", vs}, {kGunBlurHlsl, "gun_blur", ps}, {kDofHlsl, "vs", vs}, {kDofHlsl, "dof", ps},
+        {SmaaHlsl(), "vs_edges", vs}, {SmaaHlsl(), "smaa_edges", ps}, {SmaaHlsl(), "vs_weights", vs},
+        {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
+        {kSdrHdr10Hlsl, "vs", vs}, {kSdrHdr10Hlsl, "psmain", ps},
+        {kHdrHlsl, "vs", vs}, {kHdrHlsl, "hdr_mix", ps}, {kHdrHlsl, "hdr10", ps},
+        {MirrorHlsl(), "main", ps}, {PointHlsl(), "main", "gs_6_0"}, {SpriteHlsl(), "main", "gs_6_0"},
+    };
+    std::lock_guard lock(warm_lock_);
+    for (const Source& s : sources) {
+        uint64_t hash = ShaderHash(s.hlsl, s.entry, s.profile);
+        if (blobs_.count(hash) || late_shaders_.count(hash)) continue;
+        auto slot = std::make_shared<LateShader>();
+        slot->hash = hash;
+        slot->src = s.hlsl;
+        slot->entry = s.entry;
+        slot->profile = s.profile;
+        late_shaders_[hash] = slot;
+        LateJob job{};
+        job.only = true;
+        job.k.vs = hash;
+        job.vs = slot;
+        late_jobs_.push_back(std::move(job));
+    }
 }
 
 // one of the threads: what a draw asks first (MakeLate), else the lists' next pipeline not yet taken, its shaders from
@@ -3159,6 +3222,12 @@ void VulkanBackend::WarmTake(bool end) {
         }
     };
     for (Warmed& w : done) {
+        if (w.only) {
+            late_compiled_ += w.compiled;  // (a shader alone: no pipeline)
+            blobs_.try_emplace(w.vs, w.vs_code);
+            late_shaders_.erase(w.vs);
+            continue;
+        }
         VkPipeline& slot = w.pass ? warm_pass_[w.h] : pipelines_[w.h];
         if (slot) {
             vkDestroyPipeline(device_, w.pipeline, nullptr);  // (never bound)
@@ -4610,8 +4679,7 @@ Image* VulkanBackend::PrepareShownFrame(Target& t) {
 
 // SMAA's blend of src, null when it can't run
 Image* VulkanBackend::Smaa(Image& src, VkFormat fmt, uint32_t w, uint32_t h) {
-    static const std::string hlsl = std::string(kSmaaConfig) + kSmaaHlsl + kSmaaPasses;
-    if (EnsureSmaaImages(fmt, w, h) && DrawSmaaPasses(src, hlsl.c_str())) return &smaa_[2];
+    if (EnsureSmaaImages(fmt, w, h) && DrawSmaaPasses(src, SmaaHlsl().c_str())) return &smaa_[2];
     static bool told = false;  // report level: a release log drops LOG_FIRST's lines
     if (!told) LOGR("vulkan: SMAA is on but could not run: the frame is shown without it");
     told = true;
