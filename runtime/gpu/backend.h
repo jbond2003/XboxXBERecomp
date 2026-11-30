@@ -25,6 +25,8 @@ enum : uint32_t {
     kClearSunView = 0x400,
     // Not a D3DCLEAR value: this frame's view for the surfaces that mirror (d3d::Reflections), kMirrorRects of floats
     kClearMirror = 0x800,
+    // Not a D3DCLEAR value: this frame's sky is drawn with the renderer's clouds (d3d::Clouds), kSkyRects of floats
+    kClearSky = 0x1000,
 };
 constexpr uint32_t kOcclusionRects = 4;
 constexpr uint32_t kSunRects = 6;
@@ -32,6 +34,7 @@ constexpr uint32_t kSunRects = 6;
 enum SunKeep : int { kSunWhole = 0, kSunMoving = 1, kSunStill = 2 };
 constexpr uint32_t kSunViewRects = 4;
 constexpr uint32_t kMirrorRects = 20;
+constexpr uint32_t kSkyRects = 10;
 
 class Backend {
 public:

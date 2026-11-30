@@ -72,6 +72,10 @@ std::string ReversedDepthHlsl(std::string s);
 // what the last frame's picture holds along each pixel's mirrored line of sight, its alpha how much of it shows.
 // t0 the last frame's colour, t1 its depth as the renderer stores it (reversed), both read with Load.
 std::string MirrorHlsl();
+// The pixel shader of a second draw over the dome of a title's sky (d3d::Clouds), for any vertex shader made here:
+// the renderer's clouds, the sun and its glow, by night the stars and the moon's glow, to be laid over the dome with
+// (one, 1 - alpha).
+std::string SkyHlsl();
 // the geometry shader that draws a point as its console pixel
 std::string PointHlsl();
 
@@ -119,6 +123,7 @@ struct DrawConstants {
     float zparams[4];    // ReversedDepthHlsl: a w buffer's scale (0 for a z buffer), its far w, the polygon offset
     float sun[5][4];     // kTexSun, d3d::SunShadows: from; gain, shade, bias, slope; across; up; fade
     float mirror[26][4];  // MirrorHlsl, d3d::Reflections: as its comment lists them
+    float sky[10][4];     // SkyHlsl, d3d::Clouds: as its comment lists them
 };
 
 }  // namespace gpu

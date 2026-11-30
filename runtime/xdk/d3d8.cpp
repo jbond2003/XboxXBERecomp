@@ -1591,6 +1591,33 @@ void Reflections(const float* m, const float* view, float strength, float second
     }
     g_backend->Clear(g_state, gpu::kMirrorRects, reinterpret_cast<const uint8_t*>(p), gpu::kClearMirror, 0, 0, 0);
 }
+
+void Clouds(const float* m, const float* view, const Sky& sky) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    bool perspective = m[11] == 1.0f && m[15] == 0.0f;
+    if (!g_backend || !perspective || !m[0] || !m[5]) return;
+    Walk(Dev(kDevPush));  // what the title pushed itself is drawn first
+    // the projection; the world's axes in view space, w the clock, night, how much cloud; then the rest as the
+    // shader has it (DrawConstants::sky from [5])
+    float p[4 * gpu::kSkyRects] = {1 / m[0], 1 / m[5], m[8], m[9]};
+    const float last[3] = {sky.seconds, sky.night, sky.cover};
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) p[4 + r * 4 + c] = view[r * 4 + c];
+        p[4 + r * 4 + 3] = last[r];
+    }
+    for (int c = 0; c < 3; c++) {
+        p[16 + c] = sky.sun[c];
+        p[20 + c] = sky.glow[c];
+        p[24 + c] = sky.dark[c];
+        p[28 + c] = sky.mid[c];
+        p[32 + c] = sky.light[c];
+    }
+    p[19] = sky.reach;
+    p[23] = sky.glow_most;
+    p[27] = sky.wind[0];
+    p[31] = sky.wind[1];
+    g_backend->Clear(g_state, gpu::kSkyRects, reinterpret_cast<const uint8_t*>(p), gpu::kClearSky, 0, 0, 0);
+}
 }  // namespace d3d
 
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
