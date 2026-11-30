@@ -159,7 +159,25 @@ struct Target : TargetBase {
     // a copy read by draws that sample the target they render to
     ComPtr<ID3D11Texture2D> fb;
     ComPtr<ID3D11ShaderResourceView> fb_srv;
+    // MSAA (app::Settings::msaa): the scene and its depth are drawn into ms, and res is the single sample copy that
+    // is read, brought up to date by Flatten when ms was written since (stale). ms_srv: the depth, read by Flatten
+    ComPtr<ID3D11Texture2D> ms;
+    ComPtr<ID3D11RenderTargetView> ms_rtv;
+    ComPtr<ID3D11DepthStencilView> ms_dsv;
+    ComPtr<ID3D11ShaderResourceView> ms_srv;
+    uint32_t samples = 1;
+    bool stale = false;
 };
+
+// what a write to the target draws into, marked written
+ID3D11RenderTargetView* Rtv(Target& t) {
+    t.stale = true;
+    return t.ms ? t.ms_rtv.Get() : t.rtv.Get();
+}
+ID3D11DepthStencilView* Dsv(Target& t) {
+    t.stale = true;
+    return t.ms ? t.ms_dsv.Get() : t.dsv.Get();
+}
 
 struct Tex {
     ComPtr<ID3D11Resource> res;
@@ -364,6 +382,8 @@ private:
         uint32_t stencil;
     };
     void Occlusion(const State& s, const float p[4 * kOcclusionRects]);
+    uint32_t Samples(uint32_t want);
+    void Flatten(Target& t);
     void DepthOfFieldStep(const State& s, uint32_t flags);
     void GunBlur(const State& s, float amount);
     void DepthOfField(const State& s, float amount);
@@ -376,7 +396,7 @@ private:
         uint32_t dst_points;
         float kx = 1, ky = 1;  // Copy's src_kx, src_ky
     };
-    void CopyByDraw(const Target& src_t, Target& dst_t, const CopyList& l);
+    void CopyByDraw(Target& src_t, Target& dst_t, const CopyList& l);
     void CopyByRegion(const Target& src_t, Target& dst_t, const CopyList& l);
 
     // Present, in call order, each callee right after its caller
@@ -484,6 +504,8 @@ private:
     uint32_t guest_w_ = 640;
     uint32_t guest_h_ = 480;
     float scale_ = 1.0f;
+    uint32_t msaa_ = 1;      // samples in use
+    uint32_t msaa_set_ = 0;  // the setting they came from
 
     // SMAA (app::Settings::smaa): its edges, its blend weights and the blended frame, and its two lookups
     PassTexture smaa_[kSmaaTargets];
@@ -584,6 +606,8 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     CreatePassStates();
     ready_ = ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get());
     scale_ = app::RenderScale(guest_h_);
+    msaa_set_ = app::Get().msaa;
+    msaa_ = Samples(msaa_set_);
     texturedumper::Update();
     LOGI("d3d11: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
     return true;
@@ -962,7 +986,58 @@ bool D3D11Backend::CreateTargetResource(Target& t) {
     t.h = std::max(1u, uint32_t(std::lround(t.gh * scale_)));
     D3D11_TEXTURE2D_DESC td = Texture2DDesc(t.depth ? kDepthTypeless : t.fmt, t.w, t.h);
     td.BindFlags |= t.depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET;
-    return SUCCEEDED(dev_->CreateTexture2D(&td, nullptr, &t.res));
+    if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.res))) return false;
+    // the scene and its depth multisampled (the title's small maps and copies stay as they are)
+    if (msaa_ > 1 && t.gw == guest_w_ && t.gh == guest_h_) {
+        td.SampleDesc.Count = msaa_;
+        if (!t.depth) td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (SUCCEEDED(dev_->CreateTexture2D(&td, nullptr, &t.ms))) {
+            t.samples = msaa_;
+        } else {
+            LOGE("d3d11: no %ux%u target with %u samples", t.w, t.h, msaa_);
+        }
+    }
+    return true;
+}
+
+// the most samples up to want that the scene's formats take
+uint32_t D3D11Backend::Samples(uint32_t want) {
+    uint32_t n = std::clamp(want, 1u, 8u);
+    auto has = [&](DXGI_FORMAT f) {
+        UINT levels = 0;
+        return SUCCEEDED(dev_->CheckMultisampleQualityLevels(f, n, &levels)) && levels;
+    };
+    while (n > 1 && !(has(kBgra) && has(kDepthFormat))) n--;
+    if (want > 1 || n > 1) LOGR("d3d11: MSAA %ux (asked %u)", n, want);
+    return n;
+}
+
+// a multisampled target's single sample copy, res, brought up to date for a read: colour resolved, depth by its first
+// sample. No target is bound after a depth's
+void D3D11Backend::Flatten(Target& t) {
+    constexpr uint64_t kDepthFlattenKey = ~1ull;  // its shaders in passes_
+    if (!t.ms || !t.stale) return;
+    t.stale = false;
+    if (!t.depth) {
+        ctx_->ResolveSubresource(t.res.Get(), 0, t.ms.Get(), 0, t.fmt);
+        return;
+    }
+    static const std::string hlsl = std::string("#define MS\n") + kDepthHlsl;
+    const Pass* pass = EnsurePass(kDepthFlattenKey, hlsl.c_str(), "vs", "psmain");
+    if (!pass) return;
+    ID3D11ShaderResourceView* const none[4] = {};
+    ctx_->PSSetShaderResources(0, 4, none);
+    ctx_->OMSetRenderTargets(0, nullptr, t.dsv.Get());
+    bound_rt_ = bound_ds_ = nullptr;
+    SetFullViewport(t.w, t.h);
+    ID3D11ShaderResourceView* view = t.ms_srv.Get();
+    ctx_->PSSetShaderResources(0, 1, &view);
+    float c[4] = {};
+    BindPass(*pass, c, sizeof(c));
+    ctx_->OMSetDepthStencilState(depth_copy_.Get(), 0);
+    ctx_->Draw(3, 0);
+    ctx_->PSSetShaderResources(0, 1, none);
+    ctx_->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
 // the target's views, cleared as a new Direct3D 12 target starts
@@ -977,11 +1052,26 @@ bool D3D11Backend::CreateTargetViews(Target& t) {
         if (FAILED(dev_->CreateDepthStencilView(t.res.Get(), &dv, &t.dsv))) return false;
         sv.Format = kDepthRead;
         ctx_->ClearDepthStencilView(t.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, kDepthFar, 0);
+        if (t.ms) {
+            dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+            D3D11_SHADER_RESOURCE_VIEW_DESC mv{};
+            mv.Format = kDepthRead;
+            mv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+            if (FAILED(dev_->CreateDepthStencilView(t.ms.Get(), &dv, &t.ms_dsv)) ||
+                FAILED(dev_->CreateShaderResourceView(t.ms.Get(), &mv, &t.ms_srv))) {
+                return false;
+            }
+            ctx_->ClearDepthStencilView(t.ms_dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, kDepthFar, 0);
+        }
     } else {
         if (FAILED(dev_->CreateRenderTargetView(t.res.Get(), nullptr, &t.rtv))) return false;
         sv.Format = t.fmt;
         float black[4] = {0, 0, 0, 0};
         ctx_->ClearRenderTargetView(t.rtv.Get(), black);
+        if (t.ms) {
+            if (FAILED(dev_->CreateRenderTargetView(t.ms.Get(), nullptr, &t.ms_rtv))) return false;
+            ctx_->ClearRenderTargetView(t.ms_rtv.Get(), black);
+        }
     }
     return SUCCEEDED(dev_->CreateShaderResourceView(t.res.Get(), &sv, &t.srv));
 }
@@ -1031,7 +1121,7 @@ void D3D11Backend::UploadTarget(Target& t, const Surface& s) {
     }
     ComPtr<ID3D11ShaderResourceView> tex = CreatePixelTexture(px, pitch, d.width, d.height);
     if (!tex) return;
-    SetBlitTarget(t.rtv.Get(), t.w, t.h);
+    SetBlitTarget(Rtv(t), t.w, t.h);
     float uv[4] = {0, 0, 1, 1};
     Blit(tex.Get(), uv, {.alpha = true, .mul = 1 / t.range, .rtv = t.fmt, .over = over});
     t.epoch = DirtyEpoch(t.data);
@@ -1045,6 +1135,7 @@ ID3D11ShaderResourceView* D3D11Backend::Feedback(Target& t) {
         if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.fb))) return nullptr;
         dev_->CreateShaderResourceView(t.fb.Get(), nullptr, &t.fb_srv);
     }
+    Flatten(t);
     ctx_->CopyResource(t.fb.Get(), t.res.Get());
     return t.fb_srv.Get();
 }
@@ -1075,7 +1166,8 @@ bool D3D11Backend::DepthCopy(const State& s) {
     Target& dst = di->second;
     Target& src = si->second;
     if (cap_.file) fprintf(cap_.file, "%04u depth copy %08X to %08X\n", cap_.i++, src.data, dst.data);
-    ctx_->OMSetRenderTargets(0, nullptr, dst.dsv.Get());
+    Flatten(src);
+    ctx_->OMSetRenderTargets(0, nullptr, Dsv(dst));
     bound_rt_ = bound_ds_ = nullptr;
     SetFullViewport(dst.w, dst.h);
     ID3D11ShaderResourceView* view = src.srv.Get();
@@ -1091,16 +1183,20 @@ bool D3D11Backend::DepthCopy(const State& s) {
 bool D3D11Backend::BindTargets(const State& s) {
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
-    if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
+    if (rt && ds && (rt->w != ds->w || rt->h != ds->h || rt->samples != ds->samples)) ds = nullptr;
     if (!rt && !ds) return false;
     if (rt) {
         if (LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
         rt->drawn = true;
+        rt->stale = true;
     }
-    if (ds) ds->drawn = true;
+    if (ds) {
+        ds->drawn = true;
+        ds->stale = true;
+    }
     if (rt != bound_rt_ || ds != bound_ds_) {
-        ID3D11RenderTargetView* rtv = rt ? rt->rtv.Get() : nullptr;
-        ctx_->OMSetRenderTargets(rt ? 1 : 0, rt ? &rtv : nullptr, ds ? ds->dsv.Get() : nullptr);
+        ID3D11RenderTargetView* rtv = rt ? Rtv(*rt) : nullptr;
+        ctx_->OMSetRenderTargets(rt ? 1 : 0, rt ? &rtv : nullptr, ds ? Dsv(*ds) : nullptr);
         bound_rt_ = rt;
         bound_ds_ = ds;
     }
@@ -1129,6 +1225,9 @@ bool D3D11Backend::BindStageTexturesAndTargets(const State& s, DrawTextures& sta
     }
     // textures may have drawn copies that unbound the targets
     if (bound_rt_ != draw_rt_ || bound_ds_ != draw_ds_) return BindTargets(s);
+    // (a texture's copy of a target this draw writes was made before the draw)
+    if (bound_rt_) bound_rt_->stale = true;
+    if (bound_ds_) bound_ds_->stale = true;
     return true;
 }
 
@@ -1175,6 +1274,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindTargetTexture(const State& s, int st
     // the console reads the pixels it is about to overwrite: give the draw a copy
     if (feedback) return Feedback(t);
     if (t.depth) info.shadow = ShadowDepthKind(d.format);
+    Flatten(t);
     return t.srv.Get();
 }
 
@@ -1759,7 +1859,7 @@ void D3D11Backend::EndCountedDraw(uint32_t query) {
 float D3D11Backend::SamplesPerPixel() const {
     const Target* t = bound_rt_ ? bound_rt_ : bound_ds_;
     if (!t || !t->gw || !t->gh) return 1;
-    return float(t->w) * float(t->h) / (float(t->gw) * float(t->gh));
+    return float(t->w) * float(t->h) / (float(t->gw) * float(t->gh)) * float(t->samples);
 }
 
 // reports whose queries the GPU has finished, in order, written as the console's GPU writes them: time, count, then 0
@@ -1832,9 +1932,9 @@ void D3D11Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
         ClearRects(t, c, col, mask, rs);
     } else if (t.depth) {
         UINT cf = ((c.flags & kClearZ) ? D3D11_CLEAR_DEPTH : 0) | ((c.flags & kClearStencil) ? D3D11_CLEAR_STENCIL : 0);
-        ctx_->ClearDepthStencilView(t.dsv.Get(), cf, 1 - std::clamp(c.z, 0.0f, 1.0f), UINT8(c.stencil));
+        ctx_->ClearDepthStencilView(Dsv(t), cf, 1 - std::clamp(c.z, 0.0f, 1.0f), UINT8(c.stencil));
     } else {
-        ctx_->ClearRenderTargetView(t.rtv.Get(), col);
+        ctx_->ClearRenderTargetView(Rtv(t), col);
     }
     t.drawn = true;
 }
@@ -1848,9 +1948,9 @@ void D3D11Backend::ClearRects(Target& t, const ClearArgs& c, const float col[4],
     if (!pass) return;
     float k[8] = {col[0], col[1], col[2], col[3], 1 - std::clamp(c.z, 0.0f, 1.0f)};
     if (t.depth) {
-        ctx_->OMSetRenderTargets(0, nullptr, t.dsv.Get());
+        ctx_->OMSetRenderTargets(0, nullptr, Dsv(t));
     } else {
-        ID3D11RenderTargetView* rtv = t.rtv.Get();
+        ID3D11RenderTargetView* rtv = Rtv(t);
         ctx_->OMSetRenderTargets(1, &rtv, nullptr);
     }
     bound_rt_ = bound_ds_ = nullptr;
@@ -1935,6 +2035,7 @@ void D3D11Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
     float c[kAoConstants] = {p[0], p[1], p[2], p[3], p[4] * zr, past, 0, 0,
                              float(rect.left), float(rect.top), w, h, p[7], kAoMaxSpan * h, 0, 0,
                              p[8], p[9], p[10], p[11] > 0 ? p[11] : 1.0f, p[12], p[13], p[14], 0};
+    Flatten(*ds);
     PassDraw raw{kAoHlsl, "vs", p[6] ? "gtao" : "occlusion", ao_[0].rtv.Get(), rt->w, rt->h, {ds->srv.Get()},
                  c, kAoConstants};
     raw.scissor = &rect;
@@ -1944,7 +2045,7 @@ void D3D11Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
     across.scissor = &rect;
     c[kAoStepX] = 1;
     if (!DrawPass(across)) return;
-    PassDraw down{kAoHlsl, "vs", "occlusion_apply", rt->rtv.Get(), rt->w, rt->h, {nullptr, ao_[1].srv.Get()},
+    PassDraw down{kAoHlsl, "vs", "occlusion_apply", Rtv(*rt), rt->w, rt->h, {nullptr, ao_[1].srv.Get()},
                   c, kAoConstants};
     down.scissor = &rect;
     down.shade = true;
@@ -1993,8 +2094,9 @@ void D3D11Backend::GunBlur(const State& s, float amount) {
     if (!rt || !ds || rt->w != ds->w || rt->h != ds->h) return;
     ID3D11ShaderResourceView* colour = Feedback(*rt);
     if (!colour) return;
+    Flatten(*ds);
     const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, start, end};
-    if (DrawPass({kGunBlurHlsl, "vs", "gun_blur", rt->rtv.Get(), rt->w, rt->h, {colour, ds->srv.Get()}, p, 8})) {
+    if (DrawPass({kGunBlurHlsl, "vs", "gun_blur", Rtv(*rt), rt->w, rt->h, {colour, ds->srv.Get()}, p, 8})) {
         rt->drawn = true;
     }
 }
@@ -2009,12 +2111,13 @@ void D3D11Backend::DepthOfField(const State& s, float amount) {
     // the frame is shown as a picture of this shape whatever the target's own
     float aspect = app::ShownShape();
     const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, aspect, kSharp, kWhole};
-    if (DrawPass({kDofHlsl, "vs", "dof", rt->rtv.Get(), rt->w, rt->h, {colour}, p, 8})) rt->drawn = true;
+    if (DrawPass({kDofHlsl, "vs", "dof", Rtv(*rt), rt->w, rt->h, {colour}, p, 8})) rt->drawn = true;
 }
 
 // one Blit per rect: for formats or scales that differ
-void D3D11Backend::CopyByDraw(const Target& src_t, Target& dst_t, const CopyList& l) {
-    ID3D11RenderTargetView* rtv = dst_t.rtv.Get();
+void D3D11Backend::CopyByDraw(Target& src_t, Target& dst_t, const CopyList& l) {
+    Flatten(src_t);
+    ID3D11RenderTargetView* rtv = Rtv(dst_t);
     ctx_->OMSetRenderTargets(1, &rtv, nullptr);
     float gw = src_t.gw * l.kx, gh = src_t.gh * l.ky;  // the source in the guest pixels the rects use
     float src_scale = float(src_t.w) / gw;
@@ -2097,11 +2200,12 @@ void D3D11Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
     Target* dst_t = EnsureTarget(dst, false);
     if (!dst_t || src_t == dst_t) return;
     CopyList l{.count = count, .src_rects = src_rects, .dst_points = dst_points, .kx = src_kx, .ky = src_ky};
-    if (src_t->fmt != dst_t->fmt || src_kx != 1 || src_ky != 1) {
-        // formats or scales differ: drawn across
+    if (src_t->fmt != dst_t->fmt || src_kx != 1 || src_ky != 1 || dst_t->ms) {
+        // formats or scales differ, or the target is multisampled: drawn across
         CopyByDraw(*src_t, *dst_t, l);
         return;
     }
+    Flatten(*src_t);
     CopyByRegion(*src_t, *dst_t, l);
     if (cap_.file) {
         char name[32];
@@ -2255,6 +2359,7 @@ void D3D11Backend::BlitFrame(ID3D11ShaderResourceView* shown, bool alpha) {
 
 // what the frame shows: the target, SMAA's blend of it when that is on
 ID3D11ShaderResourceView* D3D11Backend::PrepareShownFrame(Target& t) {
+    Flatten(t);
     if (app::Get().smaa && !g_smaa_off.load(std::memory_order_relaxed)) {
         if (ID3D11ShaderResourceView* aa = Smaa(t.srv.Get(), t.fmt, t.w, t.h)) return aa;
     }
@@ -2427,6 +2532,7 @@ void D3D11Backend::HdrKeep(const State& s) {
         hdr_scene_.h = rt->h;
         hdr_scene_.fmt = rt->fmt;
     }
+    Flatten(*rt);
     ctx_->CopyResource(hdr_scene_.res.Get(), rt->res.Get());
     hdr_scene_kept_ = presents_;
 }
@@ -2446,6 +2552,7 @@ void D3D11Backend::SaveFrame(const Surface& front, const FrameSave& save) {
     Target* t = FindTarget(front, false);
     FrameSaveSize size = SaveSize(save);
     std::vector<uint8_t> px;
+    if (t) Flatten(*t);
     ComPtr<ID3D11Texture2D> down = t ? Shrink(t->srv.Get(), size.w, size.h, {.mul = t->range}) : nullptr;
     if (!down || !ReadBack(down.Get(), size.w, size.h, px)) {
         LOGW("d3d11: no picture of the frame for %s", save.path.filename().string().c_str());
@@ -2539,15 +2646,21 @@ void D3D11Backend::ApplySettings() {
         override_scale_ = want;
         latch_gen_++;
     }
-    if (std::fabs(want - scale_) <= 1e-4f) return;
+    uint32_t msaa = app::Get().msaa;
+    if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_set_) return;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     targets_.clear();
     scale_ = want;
+    if (msaa != msaa_set_) {
+        msaa_set_ = msaa;
+        msaa_ = Samples(msaa_set_);
+    }
     bound_rt_ = bound_ds_ = nullptr;
 }
 
 // the target shrunk with o when it is not guest sized BGRA; res null on failure
 D3D11Backend::CopySource D3D11Backend::PrepareCopySource(Target& t, const ShrinkOptions& o) {
+    Flatten(t);
     CopySource out{t.res.Get(), nullptr};
     if (t.w != t.gw || t.h != t.gh || t.fmt != kBgra) {
         out.down = Shrink(t.srv.Get(), t.gw, t.gh, o);
@@ -2716,6 +2829,7 @@ void D3D11Backend::CapSave(ID3D11ShaderResourceView* srv, uint32_t w, uint32_t h
 }
 
 void D3D11Backend::CapSave(Target& t, const char* name) {
+    Flatten(t);
     CapSave(t.srv.Get(), t.gw, t.gh, t.depth ? 1 : t.range, name);
 }
 
