@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <unordered_set>
@@ -358,5 +359,63 @@ struct HdrLevels {
     float paper, peak, power;
 };
 HdrLevels HdrSettingLevels(float sdr_white, float display_peak);
+
+// Compiled shaders, and lists of what a backend made from them, kept beside the exe across sessions in the
+// shader_cache folder. A shader is a file named by the backend's hash of its source, entry point and profile; ext
+// tells Direct3D's bytecode ("dxbc": the Direct3D 12 backend keeps its own there in the same form, and the two
+// share them) from Vulkan's ("spv"). A list is records one after another behind a header that tells whether they
+// are this build's. The version changes when the compile flags or the HLSL generators change in a way the source
+// hash misses.
+namespace shader_cache {
+
+constexpr uint32_t kVersion = 1;      // (d3d12.cpp's kShaderCacheVersion)
+constexpr size_t kListMax = 32768;    // records in a list: no more are kept
+
+std::filesystem::path Dir();
+bool Load(uint64_t hash, const char* ext, ID3DBlob** code);
+void Save(uint64_t hash, const char* ext, ID3DBlob* code);
+
+struct ListHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t record_size;
+    uint32_t pad;
+};
+
+// A list's records as earlier sessions left them, and the list opened for this session's to follow; null when it is
+// full or can't be opened. A list of another build is started again.
+template <typename T>
+FILE* OpenList(const char* what, uint32_t magic, std::vector<T>& records) {
+    char name[48];
+    std::snprintf(name, sizeof(name), "%s_%u.bin", what, kVersion);
+    std::filesystem::path path = Dir() / name;
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const ListHeader want{magic, kVersion, uint32_t(sizeof(T)), 0};
+    bool keep = false;
+    if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+        ListHeader got{};
+        keep = std::fread(&got, 1, sizeof(got), f) == sizeof(got) && !std::memcmp(&got, &want, sizeof(want));
+        uintmax_t read = sizeof(got);
+        T r;
+        while (keep && records.size() < kListMax && std::fread(&r, 1, sizeof(r), f) == sizeof(r)) {
+            read += sizeof(r);
+            records.push_back(r);
+        }
+        std::fclose(f);
+        if (records.size() >= kListMax) return nullptr;
+        // a record cut short by a session that ended while writing it: dropped, so the next lands whole
+        uintmax_t size = keep ? std::filesystem::file_size(path, ec) : 0;
+        if (keep && !ec && size != read) std::filesystem::resize_file(path, read, ec);
+    }
+    FILE* f = _wfopen(path.c_str(), keep ? L"ab" : L"wb");
+    if (f && !keep) {
+        std::fwrite(&want, sizeof(want), 1, f);
+        std::fflush(f);
+    }
+    return f;
+}
+
+}  // namespace shader_cache
 
 }  // namespace gpu

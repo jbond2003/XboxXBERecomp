@@ -1,6 +1,7 @@
 #include "gpu/backend_common.h"
 
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -999,5 +1000,49 @@ float SdrWhiteNits(HMONITOR mon) {
     }
     return kDefaultPaperNits;
 }
+
+namespace shader_cache {
+
+std::filesystem::path Dir() { return app::ExeDir() / "shader_cache"; }
+
+namespace {
+std::filesystem::path ShaderPath(uint64_t hash, const char* ext) {
+    char name[48];
+    std::snprintf(name, sizeof(name), "%016llx_%u.%s", (unsigned long long)hash, kVersion, ext);
+    return Dir() / name;
+}
+}  // namespace
+
+bool Load(uint64_t hash, const char* ext, ID3DBlob** code) {
+    std::error_code ec;
+    std::filesystem::path path = ShaderPath(hash, ext);
+    uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec || !size || size > (16u << 20)) return false;
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    Microsoft::WRL::ComPtr<ID3DBlob> blob;
+    bool ok = SUCCEEDED(D3DCreateBlob(SIZE_T(size), &blob)) &&
+              std::fread(blob->GetBufferPointer(), 1, size_t(size), f) == size_t(size);
+    std::fclose(f);
+    if (ok) *code = blob.Detach();
+    return ok;
+}
+
+// (written under another name first: a session that ends meanwhile leaves no half a shader)
+void Save(uint64_t hash, const char* ext, ID3DBlob* code) {
+    std::error_code ec;
+    std::filesystem::path path = ShaderPath(hash, ext);
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::filesystem::path temp = path;
+    temp += L".tmp";
+    FILE* f = _wfopen(temp.c_str(), L"wb");
+    if (!f) return;
+    bool ok = std::fwrite(code->GetBufferPointer(), 1, code->GetBufferSize(), f) == code->GetBufferSize();
+    ok = std::fclose(f) == 0 && ok;
+    if (ok) std::filesystem::rename(temp, path, ec);
+    if (!ok || ec) std::filesystem::remove(temp, ec);
+}
+
+}  // namespace shader_cache
 
 }  // namespace gpu
