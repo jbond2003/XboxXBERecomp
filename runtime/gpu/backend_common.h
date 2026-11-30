@@ -195,6 +195,8 @@ struct StageInfo {
     float k[4] = {1, 1, 1, 1};  // Extension::Sample's k
     float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
     bool mirror = false;        // stage 0's texture is one the title marked as mirroring (texture_override::kMirror)
+    bool sky = false;           // or as the dome of its sky (kSky)
+    bool sky_layer = false;     // or as a layer of its sky the renderer's clouds stand in for (kSkyLayer)
 };
 
 // a smaller depth surface's console size, above the address bits

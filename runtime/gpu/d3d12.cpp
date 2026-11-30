@@ -323,6 +323,8 @@ private:
     void MirrorKeep(const State& s);
     bool MirrorCopy(Target& t, ComPtr<ID3D12Resource>& copy, D3D12_RESOURCE_STATES& state);
     void DrawMirror(const Assembled& a, const DrawShaders& sh, const PsoKey& k);
+    bool SkyReady(const State& s);
+    void DrawSky(const Assembled& a, const DrawShaders& sh, const PsoKey& k);
     void GunBlur(const State& s, float amount);
     void DepthOfField(const State& s, float amount);
     // Draw, in call order, each callee right after its caller
@@ -701,6 +703,18 @@ private:
     ID3DBlob* mirror_ps_ = nullptr;
     uint64_t mirror_ph_ = 0;
     bool mirror_failed_ = false;  // its shader did not compile, or no copies: no second draws
+    // The sky's clouds (d3d::Clouds): a frame's sky as the title sent it (p), where its scene lies in the target
+    struct SkyView {
+        float p[4 * kSkyRects] = {};
+        uint64_t sent = UINT64_MAX;  // presents_ of the frame it is of
+        bool placed = false;         // its dome's first draw has filled sky_
+    };
+    SkyView sky_v_;
+    float sky_[10][4] = {};              // DrawConstants::sky
+    uint64_t sky_drawn_ = UINT64_MAX;    // presents_ of the last frame whose dome got the clouds: its layers are left out
+    ID3DBlob* sky_ps_ = nullptr;
+    uint64_t sky_ph_ = 0;
+    bool sky_failed_ = false;  // its shader did not compile: the title's sky is drawn as it is
     // depth of field: draws with a depth buffer since the last clear of depth alone, and how far the frame has come
     // (0 the world not seen yet, 1 the world is done and the gun's scene is next, 2 nothing more this frame)
     uint32_t dof_draws_ = 0;
@@ -2182,7 +2196,8 @@ void D3D12Backend::AskPassShaders() {
         {SmaaHlsl(), "vs_edges", vs}, {SmaaHlsl(), "smaa_edges", ps}, {SmaaHlsl(), "vs_weights", vs},
         {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
         {kHdrHlsl, "vs", vs}, {kHdrHlsl, "hdr_mix", ps}, {kHdrHlsl, "hdr10", ps},
-        {MirrorHlsl(), "main", ps}, {PointHlsl(), "main", "gs_5_0"}, {SpriteHlsl(), "main", "gs_5_0"},
+        {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {PointHlsl(), "main", "gs_5_0"},
+        {SpriteHlsl(), "main", "gs_5_0"},
     };
     std::lock_guard lock(warm_lock_);
     for (const Source& s : sources) {
@@ -2536,6 +2551,8 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     if (tx.pack_gen != latch_gen_) LatchPackKey(tx, d, fi, colours);
     if (tx.pack_key) LatchPackImage(tx);
     if (stage == 0 && (tx.mark & texture_override::kMirror)) stages.mirror = true;
+    if (stage == 0 && (tx.mark & texture_override::kSky)) stages.sky = true;
+    if (stage == 0 && (tx.mark & texture_override::kSkyLayer)) stages.sky_layer = true;
     const Tex& drawn = tx.swap ? *tx.swap : tx;
     FillTextureView(drawn, d, stages.sv[stage]);
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
@@ -2816,6 +2833,7 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     FillTextureConstants(s, stages, rt_shift, c);
     std::memcpy(c.sun, sun_, sizeof(c.sun));
     std::memcpy(c.mirror, mirror_, sizeof(c.mirror));
+    std::memcpy(c.sky, sky_, sizeof(c.sky));
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
@@ -3085,6 +3103,11 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // a solid surface with a mirroring texture: drawn again after, with the last frame's picture mirrored in it
     bool mirror = stages.mirror && !k.blend && k.zen && k.has_rt && k.topo == uint32_t(Topology::Triangles) &&
                   !sh.quad && !sh.sprite && MirrorReady(s);
+    // a layer of the sky the renderer's clouds stand in for, in a frame whose dome got them: left out
+    if (stages.sky_layer && sky_drawn_ == presents_ && sky_v_.sent == presents_ && bound_rt_ && !depth_only) return;
+    // the dome of the sky: drawn again after, with the renderer's clouds over it
+    bool sky = stages.sky && !k.blend && k.has_rt && !depth_only && k.topo == uint32_t(Topology::Triangles) && !sh.quad &&
+               !sh.sprite && SkyReady(s);
     if (ext_) binds_ = {};  // the extension may set anything
     if (pso != binds_.pso) cl_->SetPipelineState(pso);
     binds_.pso = pso;
@@ -3114,6 +3137,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     DrawGeometry(a);
     EndCountedDraw(query);
     if (mirror) DrawMirror(a, sh, k);
+    if (sky) DrawSky(a, sh, k);
 }
 
 // A mirroring draw of the frame's scene (stage 0's texture marked, bound_rt_ and bound_ds_ its targets): whether it
@@ -3243,6 +3267,71 @@ void D3D12Backend::DrawMirror(const Assembled& a, const DrawShaders& sh, const P
     cl_->SetGraphicsRootDescriptorTable(2, Gpu(srv_heap_.Get(), views, srv_inc_));
     binds_.pso = pso;
     binds_.views = views;
+    if (a.index_count) {
+        cl_->DrawIndexedInstanced(a.index_count, 1, 0, a.base_vertex, 0);
+    } else {
+        cl_->DrawInstanced(a.draw_count, 1, 0, 0);
+    }
+}
+
+// The dome of the title's sky is being drawn into the frame's scene (stage 0's texture marked, bound_rt_ its target):
+// whether it gets its second draw. The frame's first such draw says where the scene lies in the target (the title's
+// Clouds call comes before the scene has set its viewport) and fills the constants.
+bool D3D12Backend::SkyReady(const State& s) {
+    SkyView& now = sky_v_;
+    if (now.sent != presents_ || sky_failed_ || ext_) return false;
+    Target* rt = bound_rt_;
+    if (!rt || rt->gw != guest_w_ || rt->gh != guest_h_) return false;
+    if (!sky_ps_) {
+        sky_ps_ = Compile(SkyHlsl(), "main", "ps_5_0", sky_ph_);
+        if (!sky_ps_) {
+            sky_failed_ = true;
+            LOGE("d3d12: the sky's shader did not compile: the sky is drawn without its clouds");
+            return false;
+        }
+        LOGR("d3d12: the sky's clouds are on, %ux%u", rt->w, rt->h);
+    }
+    if (!now.placed) {
+        const Viewport& v = s.viewport;
+        float sc = float(rt->w) / float(rt->gw);
+        float x0 = std::clamp(std::floor(float(v.x) * sc), 0.0f, float(rt->w));
+        float y0 = std::clamp(std::floor(float(v.y) * sc), 0.0f, float(rt->h));
+        float x1 = std::clamp(std::floor(float(v.x + v.w) * sc), 0.0f, float(rt->w));
+        float y1 = std::clamp(std::floor(float(v.y + v.h) * sc), 0.0f, float(rt->h));
+        if (x1 <= x0 || y1 <= y0) return false;
+        const float* p = now.p;
+        float (*m)[4] = sky_;
+        for (int i = 0; i < 4; i++) m[0][i] = p[i];
+        m[1][0] = x0, m[1][1] = y0, m[1][2] = x1 - x0, m[1][3] = y1 - y0;
+        std::memcpy(m[2], p + 4, sizeof(float) * 4 * 8);
+        now.placed = true;
+    }
+    sky_drawn_ = presents_;
+    return true;
+}
+
+// The dome's draw just made, again: the same geometry and vertex shader, the sky's pixel shader laid over it by
+// (one, 1 - alpha), writing colour alone.
+void D3D12Backend::DrawSky(const Assembled& a, const DrawShaders& sh, const PsoKey& k) {
+    constexpr uint32_t kOne = 1, kInvSrcAlpha = 0x303, kAdd = 0x8006;  // as the title's states hold them
+    constexpr uint32_t kColour = 7;  // red, green and blue: the target's alpha stays the dome's
+    PsoKey sk;
+    std::memcpy(&sk, &k, sizeof(sk));
+    sk.ps = sky_ph_;
+    sk.blend = 1;
+    sk.src = kOne;
+    sk.dst = kInvSrcAlpha;
+    sk.op = kAdd;
+    sk.wmask = k.wmask & kColour;
+    sk.zwrite = 0;
+    bool late = !warm_threads_.empty() && g_late_shaders.load(std::memory_order_relaxed) && !cap_.file && !ext_;
+    ID3D12PipelineState* pso = late ? LatePipeline(sk, sh.vs_code, sky_ps_) : EnsurePipeline(sk, sh.vs_code, sky_ps_);
+    if (!pso) {
+        sky_drawn_ = UINT64_MAX;  // (its pipeline is still being made: this frame's sky is the title's own, whole)
+        return;
+    }
+    cl_->SetPipelineState(pso);
+    binds_.pso = pso;
     if (a.index_count) {
         cl_->DrawIndexedInstanced(a.index_count, 1, 0, a.base_vertex, 0);
     } else {
@@ -3620,6 +3709,14 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         if (count == kSunViewRects && rects) {
             std::memcpy(sun_view_, rects, sizeof(sun_view_));
             sun_view_on_ = true;
+        }
+        return;
+    }
+    if (flags & kClearSky) {
+        if (count == kSkyRects && rects) {
+            sky_v_ = {};
+            std::memcpy(sky_v_.p, rects, sizeof(sky_v_.p));
+            sky_v_.sent = presents_;
         }
         return;
     }

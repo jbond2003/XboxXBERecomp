@@ -86,4 +86,27 @@ struct Water {
 };
 void Reflections(const float* m, const float* view, float strength, float seconds, const Water* water = nullptr);
 
+// the title's thread, once a frame before its sky's scene is drawn: the sky gets clouds of the renderer's. A draw
+// after it with a texture the title marked as the sky's dome on stage 0 (gpu::texture_override::kSky) is drawn a
+// second time over itself: two sheets of cloud that drift, lit from the sun's side, the sun's glow and the sun; by
+// night stars, and the moon's glow through the cloud gathered over it. The draws of that frame with a texture marked
+// as a layer the clouds stand in for (kSkyLayer: the title's painted clouds, its picture of the sun's glow, its
+// moon) are left out. Everything else of the title's sky is drawn as it was.
+// m: the sky scene's camera to screen matrix, as Occlusion takes it; view: its world to camera matrix, as
+// Reflections takes it (the world's up its third row).
+struct Sky {
+    float sun[3];     // the way to the sun, by night the moon, in the world: a unit vector, all 0 for none
+    float reach;      // how wide the glow lies round it: the tangent of the angle it ends at
+    float glow[3];    // the glow's colour
+    float glow_most;  // how much of the dome the glow hides at its middle, 0 to 1
+    float dark[3];    // the clouds' colour in their own shade
+    float cover;      // how much cloud: what the cloud's edge is cut at, about 0.40 for a heavy sky to 0.52 for a light one
+    float mid[3];     // the clouds' colour
+    float night;      // 0 by day to 1 by night
+    float light[3];   // the clouds' colour where the sun or the moon lights them
+    float seconds;    // a clock for the clouds' drift, counted round 16384
+    float wind[2];    // how far the clouds drift a second along the world's x and y, in heights of the cloud
+};
+void Clouds(const float* m, const float* view, const Sky& sky);
+
 }  // namespace d3d

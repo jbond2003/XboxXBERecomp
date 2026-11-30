@@ -1482,6 +1482,177 @@ std::string MirrorHlsl() {
     return s + kMirror;
 }
 
+namespace {
+// DrawConstants::sky, from the renderer:
+//   [0] the sky scene's projection: 1 / its x and y scale, its x and y centre      [1] its viewport in target pixels
+//   [2] [3] [4] the world's x, y and z axes in view space (a line of sight's dot with each is its way in the world);
+//   w: [2] the clock in seconds, [3] night (0 by day to 1), [4] what the clouds' edge is cut at
+//   [5] the way to the sun or the moon in the world (all 0 for none), w the tangent of the angle its glow ends at
+//   [6] the glow's colour, w how much of the dome it hides at its middle
+//   [7] [8] [9] the clouds' colour in shade, their colour, and where they are lit; w: [7] [8] how far they drift a
+//   second along the world's x and y
+const char* kSky = R"(
+// a number from 0 to 1 for a place on a grid
+float SkyHash(float2 p) {
+    float3 q = frac(float3(p.x, p.y, p.x) * 0.1031);
+    q = q + dot(q, float3(q.y, q.z, q.x) + 33.33);
+    return frac((q.x + q.y) * q.z);
+}
+// the same between the grid's places, smooth
+float SkyNoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = p - i;
+    float2 u = f * f * f * (f * (f * 6 - 15) + 10);
+    float h00 = SkyHash(i), h10 = SkyHash(i + float2(1, 0)), h01 = SkyHash(i + float2(0, 1)), h11 = SkyHash(i + float2(1, 1));
+    return h00 + (h10 - h00) * u.x + (h01 - h00) * u.y + (h00 - h10 - h01 + h11) * u.x * u.y;
+}
+// that at several sizes laid over each other, each turned a little so that no grid shows
+float SkyCloud(float2 p, int sizes) {
+    float sum = 0, part = 0.5, all = 0;
+    for (int o = 0; o < sizes; o++) {
+        sum += part * SkyNoise(p);
+        all += part;
+        p = float2(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8) * 2.03 + float2(11.3, 4.7);
+        part *= 0.5;
+    }
+    return sum / all;
+}
+// A sheet of cloud over the player, bent down a little towards the horizon. d: the way looked along in the world;
+// lit: the level way to the sun; at: where the sheet has drifted to. x: how thick it is here (0 to 1), y: how much of
+// the sun's light this part of it gets, z: the cloud before its edge is cut.
+float3 SkySheet(float3 d, float2 lit, float scale, float cover, float soft, float2 at, float warp) {
+    float2 p = d.xy / (max(d.z, 0) + 0.12) * scale + at;
+    float2 w = float2(SkyCloud(p * 0.7 + float2(3.1, -1.7), 3), SkyCloud(p * 0.7 + float2(-8.2, 5.3), 3)) - 0.5;
+    p = p + w * (warp * 2);
+    float n = SkyCloud(p, 5);
+    float n2 = SkyCloud(p + lit * 0.18, 5);
+    return float3(smoothstep(cover, cover + soft, n), saturate(0.5 + (n - n2) * 4), n);
+}
+// the stars: the sky in squares on the faces of a cube round the player, a star in some of them. px: squares a pixel
+float3 SkyStars(float3 d, float px) {
+    float3 a = abs(d);
+    float most = max(a.x, max(a.y, a.z));
+    float2 uv = d.xy / a.z;
+    float face = d.z > 0 ? 0 : 1;
+    if (most > a.z) {
+        if (a.x >= a.y) {
+            uv = float2(d.y, d.z) / a.x;
+            face = d.x > 0 ? 2 : 3;
+        } else {
+            uv = float2(d.z, d.x) / a.y;
+            face = d.y > 0 ? 4 : 5;
+        }
+    }
+    float2 g = uv * 120;
+    float2 cell = floor(g);
+    float best = 0, tint = 0.5;
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            float2 sq = cell + float2(ox, oy);
+            float2 key = sq + face * 131.7;
+            if (SkyHash(key) < 0.11) {
+                float2 at = sq + 0.2 + 0.6 * float2(SkyHash(key + 17.1), SkyHash(key + 43.3));
+                float m = SkyHash(key + 71.9);
+                float m6 = m * m * m * m * m * m;
+                // (no smaller than a pixel, and as much dimmer as it is made larger: none flickers as the view turns)
+                float size = 0.006 + 0.016 * m6;
+                float wide = max(size, px * px * 0.9);
+                float2 off = g - at;
+                float v = (0.07 + 0.93 * m6 * m * m) * size / wide * exp(-dot(off, off) / wide);
+                if (v > best) {
+                    best = v;
+                    tint = SkyHash(key + 97.3);
+                }
+            }
+        }
+    }
+    return best * float3(0.85 + 0.15 * tint, 0.9 + 0.05 * tint, 1.0 - 0.2 * tint);
+}
+float4 main(VOut i) : SV_Target {
+    float2 ndc = (i.pos.xy - sky[1].xy) / sky[1].zw * float2(2, -2) + float2(-1, 1);
+    float3 v = float3((ndc - sky[0].zw) * sky[0].xy, 1);
+    float3 d = normalize(float3(dot(v, sky[2].xyz), dot(v, sky[3].xyz), dot(v, sky[4].xyz)));
+    float seconds = sky[2].w, night = sky[3].w, cover = sky[4].w;
+    float3 tosun = sky[5].xyz;
+    float has = dot(tosun, tosun) > 0.5 ? 1 : 0;
+    float along = dot(d, tosun);
+    float toward = saturate(along) * has;
+    // the angle from the sun, degrees
+    float ang = has > 0 ? degrees(acos(clamp(along, -1, 1))) : 180;
+    float2 lit = has > 0 ? normalize(tosun.xy + float2(1e-4, 0)) : float2(0.7, 0.7);
+    float2 wind = float2(sky[7].w, sky[8].w) * seconds;
+    // (under the horizon there is no cloud: nothing of it is worked out there)
+    float3 c1 = float3(0, 0.5, 0), c2 = float3(0, 0.5, 0);
+    [branch] if (d.z > 0) {
+        c1 = SkySheet(d, lit, lerp(0.9, 1.0, night), cover, lerp(0.2, 0.25, night), float2(3, 1) + wind, 0.35);
+        c2 = SkySheet(d, lit, lerp(2.6, 2.8, night), cover + 0.08, 0.25, float2(7, -2) + wind * 1.7, 0.2);
+    }
+    // the clouds thin out into the haze at the horizon
+    float hz = smoothstep(0.0, 0.22, d.z);
+    float a1 = c1.x * lerp(0.95, 0.85, night) * hz;
+    float a2 = c2.x * lerp(0.7, 0.55, night) * hz;
+    // by night the cloud gathers over the moon, so that only its glow comes through
+    float wisp = smoothstep(cover - 0.22, cover + 0.08, c1.z);
+    float veil = max((1 - smoothstep(3.0, 16.0, ang)) * wisp, exp(-(ang / 5.5) * (ang / 5.5)) * (0.7 + 0.3 * wisp));
+    a1 = max(a1, veil * 0.95 * night * has);
+    // their colour: thick middles darker, the side towards the sun lit; by night the moon lights the cloud round it
+    float nearby = exp(-ang / 20.0) * has;
+    float t3 = toward * toward * toward;
+    t3 = t3 * t3 * toward * toward;
+    float k1 = lerp(c1.y * 0.9 - smoothstep(0.0, 0.35, c1.z - 0.5) * 0.6 + 0.02 + t3 * 0.12,
+                    c1.y * 0.3 - smoothstep(0.0, 0.35, c1.z - 0.5) * 0.15 + 0.08 + nearby * (0.6 + c1.y * 0.9), night);
+    float k2 = lerp(c2.y * 0.9 - smoothstep(0.0, 0.35, c2.z - 0.5) * 0.6 + 0.02 + t3 * 0.12,
+                    c2.y * 0.3 - smoothstep(0.0, 0.35, c2.z - 0.5) * 0.15 + 0.08 + nearby * (0.6 + c2.y * 0.9), night);
+    k1 = clamp(k1, 0, 1 + 0.5 * night);
+    k2 = clamp(k2, 0, 1 + 0.5 * night);
+    float3 col1 = k1 < 0.5 ? lerp(sky[7].rgb, sky[8].rgb, k1 * 2) : lerp(sky[8].rgb, sky[9].rgb, k1 * 2 - 1);
+    float3 col2 = k2 < 0.5 ? lerp(sky[7].rgb, sky[8].rgb, k2 * 2) : lerp(sky[8].rgb, sky[9].rgb, k2 * 2 - 1);
+    // laid over the dome as the title drew it: add what is put there, a how much of the dome it hides
+    float3 add = float3(0, 0, 0);
+    float a = 0;
+    if (night > 0.01) {
+        float px = 2 * sky[0].y / sky[1].w * 120;
+        add = SkyStars(d, px) * (night * smoothstep(0.02, 0.25, d.z));
+    }
+    // the sun's glow as the title's sky has it, wide round the sun, behind the clouds as there
+    if (has > 0 && along > 0.01) {
+        float3 q = d / along - tosun;
+        float g = sky[6].w * pow(saturate(1 - length(q) / sky[5].w), 1.45) * (1 - night);
+        add = add * (1 - g) + sky[6].rgb * g;
+        a = 1 - (1 - a) * (1 - g);
+    }
+    add = add * (1 - a2) + col2 * a2;
+    a = 1 - (1 - a) * (1 - a2);
+    add = add * (1 - a1) + col1 * a1;
+    a = 1 - (1 - a) * (1 - a1);
+    float under = saturate(a1 + a2 * 0.5);
+    float edge = saturate(a1 * (1 - a1) * 4);
+    // the sun itself: a disc and its glare; thin cloud lets it through and its edges light up
+    float3 shine = saturate(sky[6].rgb * 0.5 + 0.5);
+    float disc = (1 - smoothstep(0.3, 0.6, ang)) * (1 - under) * (1 - under);
+    float glare = exp(-ang / 1.0) * 0.6 + exp(-ang / 3.5) * 0.25 + exp(-ang / 12.0) * 0.04;
+    add = add + shine * ((glare * (1 - under * 0.6) + exp(-ang / 8.0) * edge * 0.28 + disc * 1.5) * (1 - night) * has);
+    // the moon behind its cloud
+    float moon = exp(-(ang / 1.7) * (ang / 1.7)) * 0.30 + exp(-ang / 3.0) * 0.14 * under +
+                 exp(-ang / 7.0) * (0.05 + edge * 0.16 + under * 0.07) + exp(-ang / 11.0) * under * 0.10;
+    add = add + float3(0.78, 0.84, 1.0) * (moon * night * has);
+    // (a little noise, so that the slow changes of colour have no steps in 8 bits)
+    add = add + (SkyHash(i.pos.xy) - 0.5) / 255;
+    return float4(max(add, 0), a);
+}
+)";
+}  // namespace
+
+std::string SkyHlsl() {
+    std::string s = Common();
+    size_t end = s.rfind(kConstantsEnd);
+    if (end != std::string::npos) {
+        s.replace(end, std::strlen(kConstantsEnd),
+                  "    float4 zparams;\n    float4 sun[5];\n    float4 mirror[26];\n    float4 sky[10];\n};\n");
+    }
+    return s + kSky;
+}
+
 std::string PointHlsl() {
     return Common() + R"(
 [maxvertexcount(4)]
