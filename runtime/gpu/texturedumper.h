@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <vector>
 
 #include <dxgiformat.h>
@@ -44,5 +45,8 @@ void Dump(uint64_t key, const TextureDesc& d, const uint8_t* guest, const uint32
 // Ready moves the image into out; the first ask starts loading it off the calling thread.
 // None: replacement off, no pack image for key, or its file did not load
 Lookup Take(uint64_t key, Image& out);
+
+// width by height BGRA pixels, rows top down and tightly packed, written as a PNG file on a thread of its own
+void SavePng(std::filesystem::path path, uint32_t width, uint32_t height, std::vector<uint8_t> bgra);
 
 }  // namespace gpu::texturedumper

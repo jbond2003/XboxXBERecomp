@@ -542,6 +542,44 @@ bool UpdatePackFiles() {
 
 }  // namespace
 
+void SavePng(fs::path path, uint32_t width, uint32_t height, std::vector<uint8_t> bgra) {
+    if (!width || !height || bgra.size() < size_t(width) * height * 4) return;
+    std::thread([path = std::move(path), width, height, bgra = std::move(bgra)]() mutable {
+        HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        HRESULT hr;
+        {
+            ComPtr<IWICImagingFactory> wic;
+            ComPtr<IWICBitmap> bitmap;
+            ComPtr<IWICStream> file;
+            ComPtr<IWICBitmapEncoder> encoder;
+            ComPtr<IWICBitmapFrameEncode> frame;
+            WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+            hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+            if (SUCCEEDED(hr)) {
+                hr = wic->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGRA, width * 4,
+                                                 UINT(size_t(width) * height * 4), bgra.data(), &bitmap);
+            }
+            if (SUCCEEDED(hr)) hr = wic->CreateStream(&file);
+            if (SUCCEEDED(hr)) hr = file->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+            if (SUCCEEDED(hr)) hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+            if (SUCCEEDED(hr)) hr = encoder->Initialize(file.Get(), WICBitmapEncoderNoCache);
+            if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
+            if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+            if (SUCCEEDED(hr)) hr = frame->SetSize(width, height);
+            if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+            if (SUCCEEDED(hr)) hr = frame->WriteSource(bitmap.Get(), nullptr);
+            if (SUCCEEDED(hr)) hr = frame->Commit();
+            if (SUCCEEDED(hr)) hr = encoder->Commit();
+        }
+        if (SUCCEEDED(com)) CoUninitialize();
+        if (FAILED(hr)) {
+            LOGE("screenshot: %s not written (0x%08lx)", Utf8(path).c_str(), static_cast<unsigned long>(hr));
+        } else {
+            LOGR("screenshot: %s, %ux%u", Utf8(path.filename()).c_str(), width, height);
+        }
+    }).detach();
+}
+
 bool Update() {
     bool changed = LatchSettings();
     bool reloaded = g.set.replacing && UpdatePackFiles();

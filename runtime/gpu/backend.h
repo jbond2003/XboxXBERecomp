@@ -109,6 +109,9 @@ inline std::atomic<uint32_t> g_sun_static_lost{0};
 
 // F3: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};
+// A screenshot key of the title's: the next picture shown is saved as it is in the window, at the window's own size
+// with its black bars left out, as a .png named by the time under screenshots\ beside the exe
+inline std::atomic<bool> g_screenshot{false};
 
 // A title asks for a picture of the next frame presented, as a 32 bit .bmp: the rows from top to bottom of the frame
 // (fractions of its height), `width` pixels wide, the frame taken as a 4:3 picture. For one made from the player's own

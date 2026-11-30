@@ -16,6 +16,7 @@
 #include <vector>
 #include <array>
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1014,6 +1015,7 @@ private:
     void ResizeSwap();
     void UploadGammaRamp();
     void DrawFrame(Target* t, uint32_t bi);
+    void SaveScreenshot(ID3D12Resource* back);
     ID3D12Resource* PrepareShownFrame(Target* t);
     ID3D12Resource* Smaa(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t w, uint32_t h);
     struct SmaaLookup {
@@ -4672,7 +4674,44 @@ void D3D12Backend::DrawFrame(Target* t, uint32_t bi) {
     bound_rt_ = bound_ds_ = nullptr;
     if (t && shown) BlitFrame(*t, shown);
     RenderUi();
+    if (g_screenshot.exchange(false)) {
+        Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        SaveScreenshot(bb_[bi].Get());
+    }
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
+}
+
+// gpu::g_screenshot: the back buffer as it is about to be shown, cut to the frame's picture (BlitFrame's)
+void D3D12Backend::SaveScreenshot(ID3D12Resource* back) {
+    std::vector<uint8_t> px;
+    if (!bb_w_ || !bb_h_ || !ReadBack(back, bb_w_, bb_h_, px)) {
+        LOGW("d3d12: no picture of the window for a screenshot");
+        return;
+    }
+    float w = float(bb_w_), h = float(bb_h_), aspect = app::ShownShape();
+    float vw = std::min(w, h * aspect), vh = vw / aspect;
+    float left = (w - vw) / 2, top = (h - vh) / 2;
+    app::FrameView view;
+    if (app::FrameBandView(w, h, view)) left = view.x, top = view.y, vw = view.w, vh = view.h;
+    uint32_t x0 = std::min(uint32_t(std::max(left + 0.5f, 0.0f)), bb_w_ - 1);
+    uint32_t y0 = std::min(uint32_t(std::max(top + 0.5f, 0.0f)), bb_h_ - 1);
+    uint32_t cw = std::clamp(uint32_t(vw + 0.5f), 1u, bb_w_ - x0), ch = std::clamp(uint32_t(vh + 0.5f), 1u, bb_h_ - y0);
+    std::vector<uint8_t> cut(size_t(cw) * ch * 4);
+    for (uint32_t y = 0; y < ch; y++)
+        std::memcpy(&cut[size_t(y) * cw * 4], &px[(size_t(y0 + y) * bb_w_ + x0) * 4], size_t(cw) * 4);
+    for (size_t i = 3; i < cut.size(); i += 4) cut[i] = 255;
+    std::error_code ec;
+    std::filesystem::path dir = app::ExeDir() / "screenshots";
+    std::filesystem::create_directories(dir, ec);
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_s(&local, &now);
+    char stamp[40];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", &local);
+    std::filesystem::path path = dir / (std::string(stamp) + ".png");
+    for (int n = 2; n < 100 && std::filesystem::exists(path, ec); n++)
+        path = dir / (std::string(stamp) + "_" + std::to_string(n) + ".png");
+    texturedumper::SavePng(std::move(path), cw, ch, std::move(cut));
 }
 
 void D3D12Backend::ReleaseOldTextures() {
