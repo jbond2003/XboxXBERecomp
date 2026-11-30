@@ -95,6 +95,9 @@ inline std::atomic<float> g_gun_blur{0.0f};
 inline std::atomic<float> g_gun_reach{0.0f};
 // A title holds SMAA off while this is set: its menus' text, drawn sharp, is softened by it
 inline std::atomic<bool> g_smaa_off{false};
+// A draw of the world whose shader or pipeline no session has made is left out of the frames, a few of them, while
+// other threads make these, where the frame would have waited for them. Cleared: every draw waits for its own.
+inline std::atomic<bool> g_late_shaders{true};
 // A square render target of this console size (0: none) is made this many times larger still than the render scale
 // makes it, up to 4096 host pixels: a title's shadow picture laid over more of the world than it was made for
 inline std::atomic<uint32_t> g_boost_size{0};

@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <ctime>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <cwchar>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -972,6 +974,21 @@ struct DrawShaders {
     uint64_t ph = 0;
     ID3DBlob* vs_code = nullptr;
     ID3DBlob* ps_code = nullptr;
+    bool vs_late = false;  // no code yet: left for the threads (LateShader)
+    bool ps_late = false;
+};
+
+// A shader no session has compiled, of a draw that can wait for it (D3D12Backend::CanWait): its source, until one of
+// the threads has compiled it for a pipeline, or a draw that can't wait has. Whoever asks first does the work, under
+// `lock`, so it is done once.
+struct LateShader {
+    uint64_t hash = 0;  // Compile's
+    std::string src;
+    const char* entry = nullptr;
+    const char* profile = nullptr;
+    std::mutex lock;
+    bool tried = false;     // under lock
+    ComPtr<ID3DBlob> code;  // under lock: none once tried when it does not compile
 };
 
 // the render target's console size in pixels, or the depth buffer's without one
@@ -1088,7 +1105,7 @@ private:
     bool AssembleDraw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
                       Assembled& a);
     bool BindTargets(const State& s);
-    void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
+    void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh, bool late);
     bool BindStageTexturesAndTargets(const State& s, DrawTextures& stages);
     ID3D12Resource* BindTexture(const State& s, int stage, DrawTextures& stages);
     ID3D12Resource* BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
@@ -1104,7 +1121,7 @@ private:
     void CreatePackTexture(Tex& r, const texturedumper::Image& img);
     void ReleasePackTextures();
     const Tex* OverrideTexture(std::shared_ptr<const texture_override::Picture> pic);
-    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh);
+    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool late);
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
     ID3D12PipelineState* EnsurePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
@@ -1116,6 +1133,11 @@ private:
     void WarmStart();
     void WarmRun();
     void WarmTake();
+    bool CanWait(const State& s, const Assembled& a, bool into_sun) const;
+    ID3DBlob* KnownShader(uint64_t hash, bool late, bool& waits);
+    ID3DBlob* DrawShader(std::string src, const char* profile, bool late, uint64_t& hash, bool& waits);
+    ID3D12PipelineState* LatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
+    void ListPipeline(uint64_t h, const PsoKey& k);
     float TargetScale() const;  // host pixels per console pixel of the bound target
     float RenderTargetShift(const State& s, const DrawShaders& sh) const;
     void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, DrawConstants& c) const;
@@ -1333,11 +1355,30 @@ private:
     // shaders they read reach psos_, warm_pass_ and blobs_ at Present (WarmTake).
     struct Warmed {
         uint64_t h;  // the key's hash as psos_ has it, or a pass's as warm_pass_ has it
-        bool pass;
+        bool pass = false;
+        bool late = false;      // asked by a draw of this session (LatePipeline): none when it can't be made
+        uint32_t compiled = 0;  // and the shaders compiled for it
         ComPtr<ID3D12PipelineState> pso;
         uint64_t vs, ps;
         ComPtr<ID3DBlob> vs_code, ps_code;
     };
+    // The same threads then stay for what no session has made. A draw of the world that needs such a shader or
+    // pipeline (CanWait) asks them for it (LatePipeline) and is left out of the frames until a Present has taken what
+    // they made: the surface shows a few frames late, where the frame would have stopped for the compiler. What a
+    // draw asks comes before the lists' pipelines.
+    struct LateJob {
+        PsoKey k;
+        uint64_t h = 0;
+        ComPtr<ID3DBlob> vs_code, ps_code, gs;  // the shaders there are
+        std::shared_ptr<LateShader> vs, ps;     // and those to compile
+    };
+    void MakeLate(LateJob& job);
+    std::unordered_map<uint64_t, std::shared_ptr<LateShader>> late_shaders_;  // by hash, until blobs_ has the shader
+    std::unordered_map<uint64_t, PsoKey> late_psos_;                          // asked of the threads, by the key's hash
+    std::deque<LateJob> late_jobs_;                                           // under warm_lock_
+    std::condition_variable late_wake_;
+    uint32_t late_compiled_ = 0;  // for the log: shaders compiled and pipelines made this way
+    uint32_t late_made_ = 0;
     std::vector<PsoKey> warm_keys_;
     std::vector<PassRecord> warm_passes_;
     ComPtr<ID3DBlob> warm_gs_[2];  // the points' geometry shaders, plain and sprite, when a key draws points
@@ -2390,36 +2431,104 @@ void SaveCachedShader(uint64_t hash, ID3DBlob* code) {
     if (!ok || ec) std::filesystem::remove(temp, ec);
 }
 
-}  // namespace
-
-ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
+uint64_t ShaderHash(const std::string& src, const char* entry, const char* profile) {
     // one source can hold several entry points
     uint64_t profile_seed = Hash(profile, std::strlen(profile));
     uint64_t entry_seed = Hash(entry, std::strlen(entry), profile_seed);
-    hash = Hash(src.data(), src.size(), entry_seed);
-    auto it = blobs_.find(hash);
-    if (it != blobs_.end()) return it->second.Get();
-    ComPtr<ID3DBlob> code;
+    return Hash(src.data(), src.size(), entry_seed);
+}
+
+// The shader's code, on whatever thread asks: as compiled before, in this session or an earlier one, or compiled now
+// and kept (`compiled` set). None when it does not compile.
+ComPtr<ID3DBlob> LateCode(LateShader& s, bool& compiled) {
+    std::lock_guard lock(s.lock);
+    if (s.tried) return s.code;
+    s.tried = true;
+    // D3DCompile is what makes a new effect's first frame hitch
+    if (LoadCachedShader(s.hash, s.code)) return s.code;
     ComPtr<ID3DBlob> err;
-    PerfScope perf_compile{g_perf.compile};
-    // compiled before, in this session or an earlier one: D3DCompile is what makes a new effect's first frame hitch
-    if (LoadCachedShader(hash, code)) {
-        blobs_[hash] = code;
-        return code.Get();
-    }
-    g_perf.shaders++;
-    new_shaders_++;
-    HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, profile,
-                            D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
+    HRESULT hr = D3DCompile(s.src.data(), s.src.size(), nullptr, nullptr, nullptr, s.entry, s.profile,
+                            D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &s.code, &err);
     if (FAILED(hr)) {
-        LOGE("d3d12: %s compile failed: %s", profile, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
-        LOGE("%s", src.c_str());
-        blobs_[hash] = nullptr;
+        LOGE("d3d12: %s compile failed: %s", s.profile, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
+        LOGE("%s", s.src.c_str());
+        s.code.Reset();
         return nullptr;
     }
+    compiled = true;
+    SaveCachedShader(s.hash, s.code.Get());
+    return s.code;
+}
+
+}  // namespace
+
+ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
+    hash = ShaderHash(src, entry, profile);
+    auto it = blobs_.find(hash);
+    if (it != blobs_.end()) return it->second.Get();
+    PerfScope perf_compile{g_perf.compile};
+    // (left for the threads by an earlier draw: theirs is taken, or waited for, so one shader is compiled once)
+    auto late = late_shaders_.find(hash);
+    std::shared_ptr<LateShader> s = late != late_shaders_.end() ? late->second : std::make_shared<LateShader>();
+    if (late == late_shaders_.end()) {
+        s->hash = hash;
+        s->src = src;
+        s->entry = entry;
+        s->profile = profile;
+    } else {
+        late_shaders_.erase(late);
+    }
+    bool compiled = false;
+    ComPtr<ID3DBlob> code = LateCode(*s, compiled);
+    if (compiled) {
+        g_perf.shaders++;
+        new_shaders_++;
+    }
     blobs_[hash] = code;
-    SaveCachedShader(hash, code.Get());
     return code.Get();
+}
+
+// A draw's shader by a hash it has had before: its code; or none, with `waits` set, while the threads have it to
+// compile and the draw can wait (`late`). A draw that can't has it at once.
+ID3DBlob* D3D12Backend::KnownShader(uint64_t hash, bool late, bool& waits) {
+    auto it = blobs_.find(hash);
+    if (it != blobs_.end()) return it->second.Get();
+    auto slot = late_shaders_.find(hash);
+    if (slot == late_shaders_.end()) return nullptr;
+    if (late) {
+        waits = true;
+        return nullptr;
+    }
+    std::shared_ptr<LateShader> s = slot->second;
+    late_shaders_.erase(slot);
+    PerfScope perf_compile{g_perf.compile};
+    bool compiled = false;
+    ComPtr<ID3DBlob> code = LateCode(*s, compiled);
+    if (compiled) {
+        g_perf.shaders++;
+        new_shaders_++;
+    }
+    blobs_[hash] = code;
+    return code.Get();
+}
+
+// A draw's shader by its source, entry point main: Compile, but a draw that can wait (`late`) leaves a shader there is
+// no code of to the threads, with `waits` set.
+ID3DBlob* D3D12Backend::DrawShader(std::string src, const char* profile, bool late, uint64_t& hash, bool& waits) {
+    if (!late) return Compile(src, "main", profile, hash);
+    hash = ShaderHash(src, "main", profile);
+    auto it = blobs_.find(hash);
+    if (it != blobs_.end()) return it->second.Get();
+    std::shared_ptr<LateShader>& slot = late_shaders_[hash];
+    if (!slot) {
+        slot = std::make_shared<LateShader>();
+        slot->hash = hash;
+        slot->src = std::move(src);
+        slot->entry = "main";
+        slot->profile = profile;
+    }
+    waits = true;
+    return nullptr;
 }
 
 // a full screen pass's pipeline: solid, no culling, one target, writing all channels; callers set the blend
@@ -2716,12 +2825,80 @@ ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PsoKey& k, ID3DBlob* vs,
     new_psos_++;
     if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)))) LOGE("d3d12: pipeline creation failed");
     psos_[h] = pso;
-    // kept for the next session's start
-    if (pso && pso_list_ && pso_listed_.size() < kPipelineListMax && pso_listed_.insert(h).second) {
-        std::fwrite(&k, sizeof(k), 1, pso_list_);
-        lists_dirty_ = true;
-    }
+    if (pso) ListPipeline(h, k);
     return pso.Get();
+}
+
+// a draw's pipeline is kept in the list for the next session's start
+void D3D12Backend::ListPipeline(uint64_t h, const PsoKey& k) {
+    if (!pso_list_ || pso_listed_.size() >= kPipelineListMax || !pso_listed_.insert(h).second) return;
+    std::fwrite(&k, sizeof(k), 1, pso_list_);
+    lists_dirty_ = true;
+}
+
+// A draw that can be left out of some frames while other threads make its shaders and its pipeline: one of the world,
+// tested against a depth buffer, which the title draws again every frame. What is laid over the screen untested (a
+// menu, a loading picture, a copy into a texture) may be drawn once and looked at for long: it is made at once.
+bool D3D12Backend::CanWait(const State& s, const Assembled& a, bool into_sun) const {
+    if (warm_threads_.empty() || !g_late_shaders.load(std::memory_order_relaxed)) return false;
+    return bound_ds_ && (s.rs[kRsZEnable] || into_sun) && !a.pretransformed && !cap_ && !ext_;
+}
+
+// EnsurePipeline for a draw that can wait: the pipeline there is, or none while the threads make it, of the draw's
+// shaders (compiled ones, or the hashes' LateShaders). Asked once; a Present brings it (WarmTake).
+ID3D12PipelineState* D3D12Backend::LatePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps) {
+    uint64_t h = Hash(&k, sizeof(k));
+    auto it = psos_.find(h);
+    if (it != psos_.end()) return it->second.Get();
+    if (late_psos_.count(h)) return nullptr;
+    LateJob job;
+    job.k = k;
+    job.h = h;
+    job.vs_code = vs;
+    job.ps_code = ps;
+    if (!vs) {
+        auto slot = late_shaders_.find(k.vs);
+        if (slot == late_shaders_.end()) return nullptr;
+        job.vs = slot->second;
+    }
+    if (!ps && k.ps) {  // (no hash: depth alone)
+        auto slot = late_shaders_.find(k.ps);
+        if (slot == late_shaders_.end()) return nullptr;
+        job.ps = slot->second;
+    }
+    if (k.topo == uint32_t(Topology::Points)) job.gs = PointShader(k.sprite != 0);
+    late_psos_.emplace(h, k);
+    {
+        std::lock_guard lock(warm_lock_);
+        late_jobs_.push_back(std::move(job));
+    }
+    late_wake_.notify_one();
+    return nullptr;
+}
+
+// one of the threads: a draw's pipeline, its shaders compiled first where there are none
+void D3D12Backend::MakeLate(LateJob& job) {
+    Warmed w;
+    w.late = true;
+    w.h = job.h;
+    w.vs = job.k.vs;
+    w.ps = job.k.ps;
+    bool compiled = false;
+    w.vs_code = job.vs ? LateCode(*job.vs, compiled) : job.vs_code;
+    w.compiled += compiled;
+    compiled = false;
+    if (job.k.ps) w.ps_code = job.ps ? LateCode(*job.ps, compiled) : job.ps_code;
+    w.compiled += compiled;
+    if (w.vs_code && (!job.k.ps || w.ps_code)) {
+        D3D12_INPUT_ELEMENT_DESC el[16];
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.InputLayout = {el, FillInputLayout(job.k, el)};
+        FillPipelineDesc(job.k, w.vs_code.Get(), w.ps_code.Get(), d);
+        if (job.k.topo == uint32_t(Topology::Points)) ExpandPoints(d, job.gs.Get());
+        if (FAILED(dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&w.pso)))) LOGE("d3d12: pipeline creation failed");
+    }
+    std::lock_guard lock(warm_lock_);
+    warm_done_.push_back(std::move(w));
 }
 
 // A pass's pipeline for the description, its shaders by Compile's hashes: the one the session's start made of the
@@ -2755,7 +2932,7 @@ bool D3D12Backend::MakePassPipeline(uint64_t key, const D3D12_GRAPHICS_PIPELINE_
 // The lists of pipelines are read, and threads are started that make them. Read once, at the start: what this
 // session adds is for the next one.
 void D3D12Backend::WarmStart() {
-    if (pso_list_ || pass_list_ || warm_on_) return;
+    if (pso_list_ || pass_list_ || warm_on_ || !warm_threads_.empty()) return;
     pso_list_ = OpenPipelineList("pipelines", kPipelineListMagic, warm_keys_);
     pass_list_ = OpenPipelineList("passes", kPassListMagic, warm_passes_);
     // (a list holds a pipeline once, unless two sessions wrote it at the same time)
@@ -2763,7 +2940,6 @@ void D3D12Backend::WarmStart() {
     std::erase_if(warm_passes_,
                   [this](const PassRecord& r) { return !pass_listed_.insert(PassHash(r.key, r.vs, r.ps)).second; });
     warm_count_ = uint32_t(warm_keys_.size() + warm_passes_.size());
-    if (!warm_count_) return;
     for (const PsoKey& k : warm_keys_) {
         if (k.topo != uint32_t(Topology::Points)) continue;
         ComPtr<ID3DBlob>& gs = warm_gs_[k.sprite != 0];
@@ -2773,12 +2949,16 @@ void D3D12Backend::WarmStart() {
     uint32_t threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
     warm_running_.store(threads);
     warm_from_ = std::chrono::steady_clock::now();
-    warm_on_ = true;
-    LOGR("d3d12: %u pipelines from earlier sessions are being made ready on %u threads", warm_count_, threads);
+    warm_on_ = warm_count_ != 0;
+    if (warm_on_) {
+        LOGR("d3d12: %u pipelines from earlier sessions are being made ready on %u threads", warm_count_, threads);
+    }
+    // (with no list too: the threads stay for what the draws ask, LatePipeline)
     for (uint32_t i = 0; i < threads; i++) warm_threads_.emplace_back([this] { WarmRun(); });
 }
 
-// one of the threads: the next pipeline not yet taken, its shaders from the cache, made
+// one of the threads: what a draw asks first (MakeLate), else the lists' next pipeline not yet taken, its shaders from
+// the cache, made; and with the lists done, it waits for what the draws ask until the renderer goes
 void D3D12Backend::WarmRun() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     auto shader = [this](uint64_t hash) {
@@ -2792,9 +2972,34 @@ void D3D12Backend::WarmRun() {
         std::lock_guard lock(warm_lock_);
         return warm_blobs_.try_emplace(hash, code).first->second;
     };
-    while (!warm_stop_.load()) {
+    bool listing = true;  // counted in warm_running_
+    for (;;) {
+        LateJob job;
+        bool asked = false;
+        {
+            std::unique_lock lock(warm_lock_);
+            for (;;) {
+                if (warm_stop_.load()) break;
+                asked = !late_jobs_.empty();
+                if (asked) {
+                    job = std::move(late_jobs_.front());
+                    late_jobs_.pop_front();
+                }
+                if (asked || listing) break;
+                late_wake_.wait(lock);
+            }
+        }
+        if (warm_stop_.load()) break;
+        if (asked) {
+            MakeLate(job);
+            continue;
+        }
         uint32_t i = warm_next_.fetch_add(1);
-        if (i >= warm_count_) break;
+        if (i >= warm_count_) {
+            listing = false;
+            warm_running_.fetch_sub(1);
+            continue;
+        }
         Warmed w;
         w.pass = i >= warm_keys_.size();
         D3D12_INPUT_ELEMENT_DESC el[16];
@@ -2836,7 +3041,7 @@ void D3D12Backend::WarmRun() {
         std::lock_guard lock(warm_lock_);
         warm_done_.push_back(std::move(w));
     }
-    warm_running_.fetch_sub(1);
+    if (listing) warm_running_.fetch_sub(1);
 }
 
 // Present: what the threads have made since the last one becomes the draws' and the passes', unless one was made
@@ -2849,28 +3054,43 @@ void D3D12Backend::WarmTake() {
     }
     // what the lists did not have, every ten seconds or so of frames while there is any
     constexpr uint64_t kTellEvery = 600;
-    if ((new_shaders_ || new_psos_) && presents_ - new_told_ >= kTellEvery) {
-        LOGR("d3d12: %u shaders compiled and %u pipelines made during the frames (kept for the next start)", new_shaders_,
-             new_psos_);
-        new_shaders_ = new_psos_ = 0;
+    if ((new_shaders_ || new_psos_ || late_compiled_ || late_made_) && presents_ - new_told_ >= kTellEvery) {
+        LOGR("d3d12: %u shaders compiled and %u pipelines made during the frames, %u and %u on other threads (kept for "
+             "the next start)",
+             new_shaders_, new_psos_, late_compiled_, late_made_);
+        new_shaders_ = new_psos_ = late_compiled_ = late_made_ = 0;
         new_told_ = presents_;
     }
-    if (!warm_on_) return;
-    // (asked before the taking: threads that have ended have handed over all they made)
-    bool ended = warm_running_.load() == 0;
+    if (warm_threads_.empty()) return;
+    // (asked before the taking: threads done with the lists have handed over all they made of them)
+    bool ended = warm_on_ && warm_running_.load() == 0;
     std::vector<Warmed> done;
     {
         std::lock_guard lock(warm_lock_);
         done.swap(warm_done_);
     }
     for (Warmed& w : done) {
-        if (w.pass ? warm_pass_.try_emplace(w.h, w.pso).second : psos_.try_emplace(w.h, w.pso).second) warm_made_++;
+        if (w.late) {
+            // what a draw asked: a pipeline that can't be made, or a shader that does not compile, is kept as none, as
+            // a draw that made its own keeps it (and one may have, meanwhile, when it could not wait)
+            auto asked = late_psos_.find(w.h);
+            if (psos_.try_emplace(w.h, w.pso).second && w.pso) {
+                late_made_++;
+                if (asked != late_psos_.end()) ListPipeline(w.h, asked->second);
+            }
+            if (asked != late_psos_.end()) late_psos_.erase(asked);
+            late_compiled_ += w.compiled;
+        } else if (w.pass ? warm_pass_.try_emplace(w.h, w.pso).second : psos_.try_emplace(w.h, w.pso).second) {
+            warm_made_++;
+        }
         blobs_.try_emplace(w.vs, w.vs_code);
-        if (w.ps) blobs_.try_emplace(w.ps, w.ps_code);
+        late_shaders_.erase(w.vs);
+        if (w.ps) {
+            blobs_.try_emplace(w.ps, w.ps_code);
+            late_shaders_.erase(w.ps);
+        }
     }
     if (!ended) return;
-    for (std::thread& t : warm_threads_) t.join();
-    warm_threads_.clear();
     warm_blobs_.clear();
     warm_keys_ = {};
     warm_passes_ = {};
@@ -2880,7 +3100,11 @@ void D3D12Backend::WarmTake() {
 }
 
 D3D12Backend::~D3D12Backend() {
-    warm_stop_.store(true);
+    {
+        std::lock_guard lock(warm_lock_);
+        warm_stop_.store(true);
+    }
+    late_wake_.notify_all();
     for (std::thread& t : warm_threads_) t.join();
     if (pso_list_) std::fclose(pso_list_);
     if (pass_list_) std::fclose(pass_list_);
@@ -3344,15 +3568,17 @@ std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh
 }
 
 // sets sh.vh and sh.vs_code, compiling the shader on a cache miss
-void D3D12Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh) {
+// (or, for a draw that can wait, `late`, leaving it to the threads with sh.vs_late set)
+void D3D12Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh, bool late) {
     auto vit = shader_src_.find(sh.vkey);
     if (vit != shader_src_.end()) {
-        sh.vs_code = blobs_[vit->second].Get();
         sh.vh = vit->second;
+        sh.vs_code = KnownShader(sh.vh, late, sh.vs_late);
         return;
     }
     std::string src = ReversedDepthHlsl(VertexHlsl(s, a, sh));
-    sh.vs_code = Compile(sh.quad ? QuadHlsl(std::move(src)) : src, "main", "vs_5_0", sh.vh);
+    if (sh.quad) src = QuadHlsl(std::move(src));
+    sh.vs_code = DrawShader(std::move(src), "vs_5_0", late, sh.vh, sh.vs_late);
     shader_src_[sh.vkey] = sh.vh;
 }
 
@@ -3373,15 +3599,16 @@ bool D3D12Backend::BindStageTexturesAndTargets(const State& s, DrawTextures& sta
 constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
 
 // sets sh.ph and sh.ps_code, compiling the shader on a cache miss
-void D3D12Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
+// (`late` as for the vertex shader, with sh.ps_late)
+void D3D12Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool late) {
     // pixel shaders share the map with vertex shaders, the salt keeps their keys apart
     auto pit = shader_src_.find(sh.pkey ^ kPixelKeySalt);
     if (pit != shader_src_.end()) {
-        sh.ps_code = blobs_[pit->second].Get();
         sh.ph = pit->second;
+        sh.ps_code = KnownShader(sh.ph, late, sh.ps_late);
         return;
     }
-    sh.ps_code = Compile(PixelHlsl(pk), "main", "ps_5_0", sh.ph);
+    sh.ps_code = DrawShader(PixelHlsl(pk), "ps_5_0", late, sh.ph, sh.ps_late);
     shader_src_[sh.pkey ^ kPixelKeySalt] = sh.ph;
 }
 
@@ -4112,7 +4339,9 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
-    EnsureVertexShader(s, a, sh);
+    // (what no session has compiled or made is left to other threads where the draw can wait for it: not drawn then)
+    bool late = CanWait(s, a, into_sun);
+    EnsureVertexShader(s, a, sh, late);
 
     // stage textures, then the pixel shader made for them
     DrawTextures stages{};
@@ -4122,19 +4351,19 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         pk = MakePixelKey(s, stages.info);
         pk.quad = sh.quad;
         sh.pkey = Hash(&pk, sizeof(pk));
-        EnsurePixelShader(pk, sh);
-        if (!sh.ps_code && !sun_failed_ && std::any_of(std::begin(pk.tex), std::end(pk.tex), [](const TexInfo& t) { return t.flags & kTexSun; })) {
+        EnsurePixelShader(pk, sh, late);
+        if (!sh.ps_code && !sh.ps_late && !sun_failed_ && std::any_of(std::begin(pk.tex), std::end(pk.tex), [](const TexInfo& t) { return t.flags & kTexSun; })) {
             sun_failed_ = true;  // from the next draw the picture's alpha, as before
             LOGE("d3d12: the shadow picture's depth test did not compile: its shadows are its silhouettes");
         }
     }
-    if (!sh.vs_code || (!sh.ps_code && !depth_only)) return;
+    if ((!sh.vs_code && !sh.vs_late) || (!sh.ps_code && !sh.ps_late && !depth_only)) return;
 
     // pipeline
     PsoKey k;
     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
     k.sprite = sh.sprite;
-    ID3D12PipelineState* pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
+    ID3D12PipelineState* pso = late ? LatePipeline(k, sh.vs_code, sh.ps_code) : EnsurePipeline(k, sh.vs_code, sh.ps_code);
     if (!pso) return;
     // a solid surface with a mirroring texture: drawn again after, with the last frame's picture mirrored in it
     bool mirror = stages.mirror && !k.blend && k.zen && k.has_rt && k.topo == uint32_t(Topology::Triangles) &&
@@ -4272,7 +4501,9 @@ void D3D12Backend::DrawMirror(const Assembled& a, const DrawShaders& sh, const P
     mk.wmask = k.wmask & kColour;
     mk.zwrite = 0;
     mk.zfunc = kLessEqual;
-    ID3D12PipelineState* pso = EnsurePipeline(mk, sh.vs_code, mirror_ps_);
+    // (a draw of the world: the surface is mirrored from the frame its pipeline is there)
+    bool late = !warm_threads_.empty() && g_late_shaders.load(std::memory_order_relaxed) && !cap_ && !ext_;
+    ID3D12PipelineState* pso = late ? LatePipeline(mk, sh.vs_code, mirror_ps_) : EnsurePipeline(mk, sh.vs_code, mirror_ps_);
     if (!pso) return;
     DrawTextures from{};
     for (int i = 0; i < 4; i++) {
