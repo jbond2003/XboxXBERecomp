@@ -122,6 +122,8 @@ Mode Output() {
 }
 
 bool Widescreen() {
+    float asked = g_asked_shape.load(std::memory_order_relaxed);
+    if (asked > 0.0f) return asked >= 1.5f;
     // asked per frame and per HUD quad: the desktop mode lookup only runs when the resolution setting changes
     static std::atomic<uint64_t> key{~0ull};
     static std::atomic<bool> wide{true};
