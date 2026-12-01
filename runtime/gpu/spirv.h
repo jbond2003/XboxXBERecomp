@@ -18,6 +18,9 @@ namespace gpu {
 // b registers bind from 0, t registers from kSpirvTextureBinding and s registers from kSpirvSamplerBinding
 constexpr uint32_t kSpirvTextureBinding = 4;
 constexpr uint32_t kSpirvSamplerBinding = 8;
+// the shadow picture's kept part (kTexSunTwo, kPsSun's sunkept): t4 would land on the first sampler's binding, so the
+// shader names this one itself
+constexpr uint32_t kSpirvSunKeptBinding = 12;
 
 // profile as vs_6_0; null with the compiler's errors when it fails
 Microsoft::WRL::ComPtr<ID3DBlob> CompileSpirv(const std::string& src, const std::string& entry,

@@ -532,6 +532,10 @@ const char* kPsSun = R"(// The shadow picture read by its depth (kTexSun, d3d::S
 #if SUN_TWO
 // the picture's kept part (kTexSunTwo): what does not move, drawn once; the stage's picture holds only what moves.
 // Each texel is the nearer of the two, as the one picture held it when the kept part was copied under what moves.
+// (Compiled for Vulkan, t4 would land on the first sampler's binding: one of its own, kSpirvSunKeptBinding.)
+#ifdef __spirv__
+[[vk::binding(12, 0)]]
+#endif
 Texture2D sunkept : register(t4);
 #endif
 float sunopen(Texture2D t, SamplerState s, float2 at, float limit, float2 kx, float2 ky) {

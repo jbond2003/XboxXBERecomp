@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -432,6 +433,7 @@ struct Tex {
 struct DrawTextures : StageInfo {
     VkImageView view[kStages];
     uint32_t levels[kStages];  // mip levels of the view
+    VkImageView kept = VK_NULL_HANDLE;  // a stage reads the shadow picture in two (kTexSunTwo): its kept part, if any
 };
 
 // what a draw or a pass binds: the constants at b0 and b1, views at t0 to t3, samplers at s0 to s3
@@ -439,6 +441,7 @@ struct Bindings {
     VkDescriptorBufferInfo cb[2];
     VkImageView views[kStages];
     VkSampler samplers[kStages];
+    VkImageView kept;  // the shadow picture's kept part at kSpirvSunKeptBinding, or none
 };
 
 // a sampler as a stage asks for it: filters, address modes, anisotropy, the comparison (+1, 0 for none), level range
@@ -472,7 +475,7 @@ struct PassKey {
     uint32_t samples = 1;  // the target's
 };
 
-// what DrawPass draws: hlsl's two entry points over all of target, up to three images at t0 to t2, count floats of
+// what DrawPass draws: hlsl's two entry points over all of target, up to four images at t0 to t3, count floats of
 // constants at b1. hlsl is the pass's name too: one pointer for one text. shade lays the result on as colour * a +
 // rgb with the target's alpha kept, scissor keeps the draw inside it
 struct PassDraw {
@@ -480,7 +483,7 @@ struct PassDraw {
     const char* vs_entry;
     const char* ps_entry;
     Image* target;
-    Image* src[3];
+    Image* src[4];
     const float* constants;
     size_t count;
     bool shade = false;
@@ -897,6 +900,15 @@ private:
     int sun_kept_i_ = 0;
     int sun_k_id_[2] = {-1, -1};  // the part each holds (d3d::SunPicture::id), -1 none
     bool sun_kept_ = false;       // a frame was made from the kept part, logged once
+    // the picture the world reads holds only what moves and the kept part is read beside it (kTexSunTwo); false while
+    // that picture holds everything
+    bool sun_two_ = false;
+    Image* SunKept();
+    // the clouds' shadow pattern, made once on a thread of its own (BakeCloudShade) and read by the pass from then on
+    Image shade_lut_;
+    std::future<std::vector<uint8_t>> shade_bake_;
+    int shade_lut_state_ = 0;  // 1 being made, 2 there, 3 could not be made: the pass works the pattern out
+    Image* ShadePattern();
     float sun_[4 * 5] = {};       // DrawConstants::sun
     int sun_keep_ = kSunWhole, sun_id_ = 0;  // d3d::SunPicture's, this frame
     bool sun_on_ = false;         // sent this frame
@@ -1226,6 +1238,7 @@ VulkanBackend::~VulkanBackend() {
         for (Target* t : {&sun_w_, &sun_k_[0], &sun_k_[1]}) DestroyImage(t->img);
         for (Image& i : ao_) DestroyImage(i);
         for (Image& i : smaa_lut_) DestroyImage(i);
+        DestroyImage(shade_lut_);
         DestroyBuffer(shot_.picture);
         DestroyBuffer(shot_.panel);
         vkDestroyDescriptorPool(device_, ui_pool_, nullptr);
@@ -1429,13 +1442,14 @@ bool VulkanBackend::CreateDevice() {
 
 // one push descriptor set: the constants at b0 and b1, then the views and the samplers at their shifted bindings
 bool VulkanBackend::CreateLayouts() {
-    VkDescriptorSetLayoutBinding b[2 + 2 * kStages] = {};
+    VkDescriptorSetLayoutBinding b[2 + 2 * kStages + 1] = {};
     constexpr VkShaderStageFlags all = VK_SHADER_STAGE_ALL_GRAPHICS;
     for (uint32_t i = 0; i < 2; i++) b[i] = {i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, all, nullptr};
     for (uint32_t i = 0; i < kStages; i++) {
         b[2 + i] = {kSpirvTextureBinding + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, all, nullptr};
         b[2 + kStages + i] = {kSpirvSamplerBinding + i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, all, nullptr};
     }
+    b[2 + 2 * kStages] = {kSpirvSunKeptBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     si.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     si.bindingCount = uint32_t(std::size(b));
@@ -1901,7 +1915,9 @@ void VulkanBackend::PushBindings(const Bindings& b) {
         views[i] = {VK_NULL_HANDLE, b.views[i] ? b.views[i] : dummy_[kTex2D].view, kReadOnly};
         samplers[i] = {b.samplers[i] ? b.samplers[i] : point_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     }
-    VkWriteDescriptorSet w[4] = {};
+    // (none: the stand in, which reads zero, nothing nearer than the picture's far end)
+    VkDescriptorImageInfo kept{VK_NULL_HANDLE, b.kept ? b.kept : dummy_[kTex2D].view, kReadOnly};
+    VkWriteDescriptorSet w[5] = {};
     for (VkWriteDescriptorSet& x : w) x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     for (uint32_t i = 0; i < 2; i++) {
         w[i].dstBinding = i;
@@ -1918,7 +1934,11 @@ void VulkanBackend::PushBindings(const Bindings& b) {
     w[3].descriptorCount = kStages;
     w[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     w[3].pImageInfo = samplers;
-    vkCmdPushDescriptorSetKHR(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 4, w);
+    w[4].dstBinding = kSpirvSunKeptBinding;
+    w[4].descriptorCount = 1;
+    w[4].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    w[4].pImageInfo = &kept;
+    vkCmdPushDescriptorSetKHR(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 5, w);
 }
 
 uint64_t ShaderHash(const std::string& src, const char* entry, const char* profile) {
@@ -2190,7 +2210,7 @@ bool VulkanBackend::DrawPass(const PassDraw& d) {
     VkPipeline p = EnsurePassPipeline(key);
     if (!p) return false;
     VkImageView views[kStages] = {};
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (!d.src[i]) continue;
         Transition(*d.src[i], kReadOnly);
         views[i] = d.src[i]->view;
@@ -2365,18 +2385,29 @@ void VulkanBackend::SunBegin() {
         if (sun_k_id_[sun_kept_i_] != sun_id_ && sun_k_id_[1 - sun_kept_i_] == sun_id_) sun_kept_i_ = 1 - sun_kept_i_;
         Target& kept = sun_k_[sun_kept_i_];
         if (kept.img.image && sun_k_id_[sun_kept_i_] == sun_id_) {
-            EndRendering();
-            Transition(kept.img, kCopySource);
-            Transition(sun_w_.img, kCopyDest);
-            VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-            VkImageCopy all{layer, {0, 0, 0}, layer, {0, 0, 0}, {sun_w_.w, sun_w_.h, 1}};
-            vkCmdCopyImage(Cmd(), kept.img.image, kCopySource, sun_w_.img.image, kCopyDest, 1, &all);
-            if (!sun_kept_) sun_kept_ = true, LOGR("vulkan: the shadow picture's still part is kept between frames");
+            // what moves alone in the picture the world reads, the kept part read beside it: no copy of it
+            ClearWhole(sun_w_.img, true);
+            sun_two_ = true;
+            if (!sun_kept_) {
+                sun_kept_ = true;
+                LOGR("vulkan: the shadow picture's still part is kept between frames, read beside what moves");
+            }
             return;
         }
         g_sun_static_lost.fetch_add(1, std::memory_order_relaxed);  // the title draws that part again
     }
     ClearWhole(sun_w_.img, true);
+    sun_two_ = false;
+}
+
+// The kept part to read beside the picture the world reads, in the layout it is read in; null while that picture
+// holds everything. (In a frame that only adds to the part being made, kSunStill, both are as the last frame left
+// them.)
+Image* VulkanBackend::SunKept() {
+    Target& kept = sun_k_[sun_kept_i_];
+    if (!sun_two_ || !kept.img.image) return nullptr;
+    Transition(kept.img, kReadOnly);
+    return &kept.img;
 }
 
 void VulkanBackend::DropSunDepth() {
@@ -2388,6 +2419,7 @@ void VulkanBackend::DropSunDepth() {
         *t = Target{};
     }
     sun_k_id_[0] = sun_k_id_[1] = -1;
+    sun_two_ = false;
 }
 
 // the most samples up to want that colour, depth and stencil attachments all take
@@ -2654,7 +2686,8 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
         if (!sun_begun_ && sun_keep_ != kSunStill) SunBegin();
         stages.rt[stage] = true;
         info.kind = kTex2D;
-        info.flags |= kTexTarget | kTexSun;
+        info.flags |= kTexTarget | kTexSun | kTexSunTwo;
+        if (Image* kept = SunKept()) stages.kept = kept->view;
         bool light = stage > 0 && stages.view[stage - 1] && stages.info[stage - 1].kind == kTex2D && !stages.rt[stage - 1];
         if (light) info.flags |= kTexSunLight;
         Transition(sun_w_.img, kReadOnly);
@@ -3098,14 +3131,15 @@ void VulkanBackend::AskPassShaders() {
         {kAoHlsl, "vs", vs}, {kAoHlsl, "occlusion", ps}, {kAoHlsl, "gtao", ps},
         {AoNearHlsl(), "vs", vs}, {AoNearHlsl(), "occlusion_near", ps},
         {kAoHlsl, "occlusion_blur", ps}, {kAoHlsl, "occlusion_apply", ps},
-        {AoHlsl(true), "vs", vs}, {AoHlsl(true), "occlusion_apply_sun", ps},
+        {AoHlsl(true, true), "vs", vs}, {AoHlsl(true, true), "occlusion_apply_sun", ps},
         {kGunBlurHlsl, "vs", vs}, {kGunBlurHlsl, "gun_blur", ps}, {kDofHlsl, "vs", vs}, {kDofHlsl, "dof", ps},
         {SmaaHlsl(), "vs_edges", vs}, {SmaaHlsl(), "smaa_edges", ps}, {SmaaHlsl(), "vs_weights", vs},
         {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
         {kSdrHdr10Hlsl, "vs", vs}, {kSdrHdr10Hlsl, "psmain", ps},
         {kHdrHlsl, "vs", vs}, {kHdrHlsl, "hdr_mix", ps}, {kHdrHlsl, "hdr10", ps},
         {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {CloudShadeHlsl(), "vs", vs},
-        {CloudShadeHlsl(), "main", ps}, {PointHlsl(), "main", "gs_6_0"},
+        {CloudShadeHlsl(), "main", ps}, {CloudShadeHlsl(true), "vs", vs}, {CloudShadeHlsl(true), "main", ps},
+        {PointHlsl(), "main", "gs_6_0"},
         {SpriteHlsl(), "main", "gs_6_0"},
     };
     std::lock_guard lock(warm_lock_);
@@ -3520,6 +3554,7 @@ void VulkanBackend::SetTextureViewsAndSamplers(const State& s, const Assembled& 
         // the shadow picture's depth is read texel by texel (a gather): no filter is asked of its format
         if (stages.info[i].flags & kTexSun) b.samplers[i] = point_;
     }
+    b.kept = stages.kept;
 }
 
 // viewport covers the target, the guest viewport is in the shader; scissor clips to it
@@ -4186,10 +4221,11 @@ void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]
     if (sun) {
         // the same pass with the scene's depth at t0 and the picture's at t2
         PassDraw lit = down;
-        lit.hlsl = AoHlsl(true).c_str();
+        lit.hlsl = AoHlsl(true, true).c_str();
         lit.ps_entry = "occlusion_apply_sun";
         lit.src[0] = &ds->img;
         lit.src[2] = &sun->img;
+        lit.src[3] = SunKept();
         if (DrawPass(lit)) {
             rt->drawn = true;
             ao_frame_ = presents_, ao_ds_ = ds, ao_draws_ = dof_draws_;
@@ -4207,8 +4243,29 @@ void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]
 // The clouds' shadows over the scene just drawn, and the sky's colour in its shade (d3d::CloudShade): one pass that
 // multiplies the colour, from the scene's depth and, where the occlusion was laid just before, its picture. Only in a
 // frame whose sky got the clouds: the shadows are those clouds'.
+// The pattern's picture once it is made; until then, and if it cannot be made, none: the pass works the pattern out
+// for every pixel.
+Image* VulkanBackend::ShadePattern() {
+    if (shade_lut_state_ == 0) {
+        shade_bake_ = std::async(std::launch::async, BakeCloudShade);
+        shade_lut_state_ = 1;
+    }
+    if (shade_lut_state_ == 1 && shade_bake_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        std::vector<uint8_t> data = shade_bake_.get();
+        const uint32_t n = kCloudBakeSize;
+        if (data.size() == size_t(n) * n * 2 && CreateLookupImage(shade_lut_, VK_FORMAT_R8G8_UNORM, n, n, 2, data.data())) {
+            shade_lut_state_ = 2;
+            LOGR("vulkan: the clouds' shadow pattern is read from a picture made once, %ux%u", n, n);
+        } else {
+            shade_lut_state_ = 3;
+            LOGE("vulkan: no picture for the clouds' shadow pattern: it is worked out for every pixel");
+        }
+    }
+    return shade_lut_state_ == 2 ? &shade_lut_ : nullptr;
+}
+
 void VulkanBackend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
-    static const std::string hlsl = CloudShadeHlsl();
+    static const std::string computed = CloudShadeHlsl(), read = CloudShadeHlsl(true);
     if (sky_drawn_ != presents_) return;
     Target* rt = FindTarget(s.rt, false);
     Target* ds = FindTarget(s.zs, true);
@@ -4237,7 +4294,9 @@ void VulkanBackend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
                                    p[8], p[9], p[10], p[22], p[12], p[13], p[14], p[23], p[16], p[17], p[18], p[11],
                                    p[28], p[29], p[30], p[15], p[27], p[31], p[32], p[33],
                                    p[24], p[25], p[26], p[19]};
-    PassDraw pass{hlsl.c_str(), "vs", "main", &rt->img, {&ds->img, occluded ? &ao_[1] : nullptr}, c, kAoConstants};
+    Image* lut = ShadePattern();
+    PassDraw pass{(lut ? read : computed).c_str(), "vs", "main", &rt->img,
+                  {&ds->img, occluded ? &ao_[1] : nullptr, nullptr, lut}, c, kAoConstants};
     pass.scissor = &rect;
     pass.twice = true;
     bool drawn = DrawPass(pass);

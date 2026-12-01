@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -216,6 +217,8 @@ struct Tex {
 struct DrawTextures : StageInfo {
     ID3D11ShaderResourceView* srv[4];
     uint32_t levels[4];  // mip levels of the view
+    bool two = false;                          // a stage reads the shadow picture in two (kTexSunTwo): a view at t4
+    ID3D11ShaderResourceView* kept = nullptr;  // its kept part, none while the stage's picture holds everything
 };
 
 // Shrink's settings past the source and the size; into: a copy from an earlier call to draw over again
@@ -240,7 +243,7 @@ struct PassTexture {
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
 };
 
-// what DrawPass draws: hlsl's two entry points over all of a w x h target, up to three views at t0 to t2, count
+// what DrawPass draws: hlsl's two entry points over all of a w x h target, up to four views at t0 to t3, count
 // floats of constants at b1; blend from 0 to 1 blends the result into the target by that much, shade lays it on as
 // colour * a + rgb with the target's alpha kept, scissor keeps the draw inside it
 struct PassDraw {
@@ -249,7 +252,7 @@ struct PassDraw {
     const char* ps_entry;
     ID3D11RenderTargetView* rtv;
     uint32_t w, h;
-    ID3D11ShaderResourceView* src[3];
+    ID3D11ShaderResourceView* src[4];
     const float* constants;
     size_t count;
     float blend = -1;
@@ -616,6 +619,15 @@ private:
     int sun_kept_i_ = 0;
     int sun_k_id_[2] = {-1, -1};  // the part each holds (d3d::SunPicture::id), -1 none
     bool sun_kept_ = false;       // a frame was made from the kept part, logged once
+    // the picture the world reads holds only what moves and the kept part is read beside it (kTexSunTwo); false while
+    // that picture holds everything
+    bool sun_two_ = false;
+    ID3D11ShaderResourceView* SunKept() { return sun_two_ ? sun_k_[sun_kept_i_].srv.Get() : nullptr; }
+    // the clouds' shadow pattern, made once on a thread of its own (BakeCloudShade) and read by the pass from then on
+    PassTexture shade_lut_;
+    std::future<std::vector<uint8_t>> shade_bake_;
+    int shade_lut_state_ = 0;  // 1 being made, 2 there, 3 could not be made: the pass works the pattern out
+    ID3D11ShaderResourceView* ShadePattern();
     float sun_[4 * 5] = {};       // DrawConstants::sun
     int sun_keep_ = kSunWhole, sun_id_ = 0;  // d3d::SunPicture's, this frame
     bool sun_on_ = false;         // sent this frame
@@ -1181,13 +1193,14 @@ void D3D11Backend::AskPassShaders() {
         {kAoHlsl, "vs", vs}, {kAoHlsl, "occlusion", ps}, {kAoHlsl, "gtao", ps},
         {AoNearHlsl(), "vs", vs}, {AoNearHlsl(), "occlusion_near", ps},
         {kAoHlsl, "occlusion_blur", ps}, {kAoHlsl, "occlusion_apply", ps},
-        {AoHlsl(true), "vs", vs}, {AoHlsl(true), "occlusion_apply_sun", ps},
+        {AoHlsl(true, true), "vs", vs}, {AoHlsl(true, true), "occlusion_apply_sun", ps},
         {kGunBlurHlsl, "vs", vs}, {kGunBlurHlsl, "gun_blur", ps}, {kDofHlsl, "vs", vs}, {kDofHlsl, "dof", ps},
         {SmaaHlsl(), "vs_edges", vs}, {SmaaHlsl(), "smaa_edges", ps}, {SmaaHlsl(), "vs_weights", vs},
         {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
         {kHdrHlsl, "vs", vs}, {kHdrHlsl, "hdr_mix", ps}, {kHdrHlsl, "hdr10", ps},
         {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {CloudShadeHlsl(), "vs", vs},
-        {CloudShadeHlsl(), "main", ps}, {PointHlsl(), "main", kCodeOnly},
+        {CloudShadeHlsl(), "main", ps}, {CloudShadeHlsl(true), "vs", vs}, {CloudShadeHlsl(true), "main", ps},
+        {PointHlsl(), "main", kCodeOnly},
         {SpriteHlsl(), "main", kCodeOnly},
     };
     std::lock_guard lock(warm_lock_);
@@ -1373,7 +1386,7 @@ bool D3D11Backend::DrawPass(const PassDraw& d) {
     ID3D11ShaderResourceView* const none[4] = {};
     ctx_->PSSetShaderResources(0, 4, none);
     SetBlitTarget(d.rtv, d.w, d.h);
-    ID3D11ShaderResourceView* const views[4] = {d.src[0], d.src[1], d.src[2], nullptr};
+    ID3D11ShaderResourceView* const views[4] = {d.src[0], d.src[1], d.src[2], d.src[3]};
     ctx_->PSSetShaderResources(0, 4, views);
     BindPass(*pass, d.constants, d.count * sizeof(float));
     if (d.blend >= 0) {
@@ -1557,6 +1570,9 @@ void D3D11Backend::SunBegin() {
     sun_begun_ = true;
     sun_drawn_ = true;
     auto clear = [&](Target& t) { ctx_->ClearDepthStencilView(t.dsv.Get(), D3D11_CLEAR_DEPTH, kDepthFar, 0); };
+    // (the kept part's view at t4 off: the part may be the one drawn into next)
+    ID3D11ShaderResourceView* const none = nullptr;
+    ctx_->PSSetShaderResources(4, 1, &none);
     if (sun_keep_ == kSunStill) {
         int made = 1 - sun_kept_i_;
         if (sun_k_id_[made] != sun_id_) {
@@ -1569,13 +1585,19 @@ void D3D11Backend::SunBegin() {
         if (sun_k_id_[sun_kept_i_] != sun_id_ && sun_k_id_[1 - sun_kept_i_] == sun_id_) sun_kept_i_ = 1 - sun_kept_i_;
         Target& kept = sun_k_[sun_kept_i_];
         if (kept.res && sun_k_id_[sun_kept_i_] == sun_id_) {
-            ctx_->CopyResource(sun_w_.res.Get(), kept.res.Get());
-            if (!sun_kept_) sun_kept_ = true, LOGR("d3d11: the shadow picture's still part is kept between frames");
+            // what moves alone in the picture the world reads, the kept part read beside it: no copy of it
+            clear(sun_w_);
+            sun_two_ = true;
+            if (!sun_kept_) {
+                sun_kept_ = true;
+                LOGR("d3d11: the shadow picture's still part is kept between frames, read beside what moves");
+            }
             return;
         }
         g_sun_static_lost.fetch_add(1, std::memory_order_relaxed);  // the title draws that part again
     }
     clear(sun_w_);
+    sun_two_ = false;
 }
 
 void D3D11Backend::DropSunDepth() {
@@ -1588,6 +1610,7 @@ void D3D11Backend::DropSunDepth() {
         *t = Target{};
     }
     sun_k_id_[0] = sun_k_id_[1] = -1;
+    sun_two_ = false;
 }
 
 // the most samples up to want that the scene's formats take
@@ -1863,7 +1886,9 @@ ID3D11ShaderResourceView* D3D11Backend::BindTargetTexture(const State& s, int st
         if (!sun_begun_ && sun_keep_ != kSunStill) SunBegin();
         stages.rt[stage] = true;
         info.kind = kTex2D;
-        info.flags |= kTexTarget | kTexSun;
+        info.flags |= kTexTarget | kTexSun | kTexSunTwo;
+        stages.two = true;
+        stages.kept = SunKept();
         bool light = stage > 0 && stages.srv[stage - 1] && stages.info[stage - 1].kind == kTex2D && !stages.rt[stage - 1];
         if (light) info.flags |= kTexSunLight;
         return sun_w_.srv.Get();
@@ -2321,6 +2346,7 @@ D3D11_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
 // a stage without a texture reads a null view, which gives 0 as Direct3D 12's null views do
 void D3D11Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages) {
     ctx_->PSSetShaderResources(0, 4, stages.srv);
+    if (stages.two) ctx_->PSSetShaderResources(4, 1, &stages.kept);
     bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
     bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
     uint32_t aniso = app::Get().aniso;
@@ -3022,10 +3048,11 @@ void D3D11Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
     if (sun) {
         // the same pass with the scene's depth at t0 and the picture's at t2
         PassDraw lit = down;
-        lit.hlsl = AoHlsl(true).c_str();
+        lit.hlsl = AoHlsl(true, true).c_str();
         lit.ps_entry = "occlusion_apply_sun";
         lit.src[0] = ds->srv.Get();
         lit.src[2] = sun->srv.Get();
+        lit.src[3] = SunKept();
         if (DrawPass(lit)) {
             rt->drawn = true;
             ao_frame_ = presents_, ao_ds_ = ds, ao_draws_ = dof_draws_;
@@ -3043,8 +3070,30 @@ void D3D11Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
 // The clouds' shadows over the scene just drawn, and the sky's colour in its shade (d3d::CloudShade): one pass that
 // multiplies the colour, from the scene's depth and, where the occlusion was laid just before, its picture. Only in a
 // frame whose sky got the clouds: the shadows are those clouds'.
+// The pattern's picture once it is made; until then, and if it cannot be made, none: the pass works the pattern out
+// for every pixel.
+ID3D11ShaderResourceView* D3D11Backend::ShadePattern() {
+    if (shade_lut_state_ == 0) {
+        shade_bake_ = std::async(std::launch::async, BakeCloudShade);
+        shade_lut_state_ = 1;
+    }
+    if (shade_lut_state_ == 1 && shade_bake_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        std::vector<uint8_t> data = shade_bake_.get();
+        const uint32_t n = kCloudBakeSize;
+        if (data.size() == size_t(n) * n * 2 && CreateLookupTexture(shade_lut_, DXGI_FORMAT_R8G8_UNORM, n, n, 2, data.data())) {
+            shade_lut_state_ = 2;
+            LOGR("d3d11: the clouds' shadow pattern is read from a picture made once, %ux%u", n, n);
+        } else {
+            shade_lut_ = {};
+            shade_lut_state_ = 3;
+            LOGE("d3d11: no picture for the clouds' shadow pattern: it is worked out for every pixel");
+        }
+    }
+    return shade_lut_state_ == 2 ? shade_lut_.srv.Get() : nullptr;
+}
+
 void D3D11Backend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
-    static const std::string hlsl = CloudShadeHlsl();
+    static const std::string computed = CloudShadeHlsl(), read = CloudShadeHlsl(true);
     if (sky_drawn_ != presents_) return;
     Target* rt = FindTarget(s.rt, false);
     Target* ds = FindTarget(s.zs, true);
@@ -3074,8 +3123,9 @@ void D3D11Backend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
                                    p[28], p[29], p[30], p[15], p[27], p[31], p[32], p[33],
                                    p[24], p[25], p[26], p[19]};
     Flatten(*ds);
-    PassDraw pass{hlsl.c_str(), "vs", "main", Rtv(*rt), rt->w, rt->h,
-                  {ds->srv.Get(), occluded ? ao_[1].srv.Get() : nullptr}, c, kAoConstants};
+    ID3D11ShaderResourceView* lut = ShadePattern();
+    PassDraw pass{(lut ? read : computed).c_str(), "vs", "main", Rtv(*rt), rt->w, rt->h,
+                  {ds->srv.Get(), occluded ? ao_[1].srv.Get() : nullptr, nullptr, lut}, c, kAoConstants};
     pass.scissor = &rect;
     pass.twice = true;
     bool drawn = DrawPass(pass);
