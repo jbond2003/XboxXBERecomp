@@ -1625,11 +1625,16 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         // where the sun's ray through the pixel meets level ground, on the sheet: what stands up is shaded with the
         // ground its shadow falls on
         float2 g = float2(wx.w, wy.w) + (rel.xy - sun.xy * rel.z) * opt.x;
-        // the sky's first sheet there, with its curl; fewer sizes of it: a cloud's shadow has no fine edge
+        // Broken cloud: small ragged patches of shade, soft, darker at their middles, gathered where a wide sheet
+        // has cloud and none where it is clear. (One sheet cut at an edge gave giant even blobs: a player's word.)
         float2 q = g * 0.9 + float2(3, 1) + cloud.zw;
         float2 curl = float2(SkyCloud(q * 0.7 + float2(3.1, -1.7), 3), SkyCloud(q * 0.7 + float2(-8.2, 5.3), 3)) - 0.5;
-        float n = SkyCloud(q + curl * 0.7, 3);
-        shade = smoothstep(cloud.x, cloud.x + cloud.y, n);
+        // where the cloud is, three patches wide and more
+        float wide = SkyCloud(q * 0.35 + curl * 0.7 + float2(7.7, 2.3), 2);
+        // the patches, their edges torn by a finer sheet that drifts a little on its own
+        float2 w = q + curl * 0.9;
+        float n = SkyCloud(w, 5) + (SkyCloud(w * 4.1 + float2(5.2, -9.1) + cloud.zw * 0.3, 3) - 0.5) * 0.18;
+        shade = smoothstep(cloud.x - 0.14, cloud.x + 0.16, wide) * smoothstep(cloud.x - 0.04, cloud.x - 0.04 + cloud.y, n);
     }
     // in the open a little more light than the title's, under cloud less
     float light = lerp(1 + most * 0.2, 1 - most, shade);
