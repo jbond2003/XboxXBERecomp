@@ -4221,7 +4221,7 @@ void VulkanBackend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
                                    float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top),
                                    p[6], occluded ? 1.0f : 0.0f, 0, 0,
                                    p[8], p[9], p[10], p[22], p[12], p[13], p[14], p[23], p[16], p[17], p[18], p[11],
-                                   p[28], p[29], p[30], p[15], p[27], 0, p[32], p[33],
+                                   p[28], p[29], p[30], p[15], p[27], p[31], p[32], p[33],
                                    p[24], p[25], p[26], p[19]};
     PassDraw pass{hlsl.c_str(), "vs", "main", &rt->img, {&ds->img, occluded ? &ao_[1] : nullptr}, c, kAoConstants};
     pass.scissor = &rect;
