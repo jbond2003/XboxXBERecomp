@@ -529,8 +529,16 @@ const char* kPsSun = R"(// The shadow picture read by its depth (kTexSun, d3d::S
 // text, and so its place in the cache of compiled ones, is as it was.
 
 // kx, ky: the weights of a gather's left and right columns, of its upper and lower rows (v grows downwards)
+#if SUN_TWO
+// the picture's kept part (kTexSunTwo): what does not move, drawn once; the stage's picture holds only what moves.
+// Each texel is the nearer of the two, as the one picture held it when the kept part was copied under what moves.
+Texture2D sunkept : register(t4);
+#endif
 float sunopen(Texture2D t, SamplerState s, float2 at, float limit, float2 kx, float2 ky) {
     float4 g = t.GatherRed(s, at);  // left lower, right lower, right upper, left upper
+#if SUN_TWO
+    g = max(g, sunkept.GatherRed(s, at));
+#endif
     return dot(step(g, limit), float4(kx.x * ky.y, kx.y * ky.y, kx.y * ky.x, kx.x * ky.x));
 }
 float4 sunshadow(Texture2D t, SamplerState s, float3 p, float2 at, float4 light) {
@@ -1031,7 +1039,12 @@ std::string PixelHlsl(const PixelKey& k) {
         if (end != std::string::npos) s.replace(end, std::strlen(kConstantsEnd), kConstantsEndSun);
     }
     s += PsHelpers();
-    if (sun) s += kPsSun;
+    if (sun) {
+        bool two = false;
+        for (const TexInfo& t : k.tex) two = two || (t.flags & kTexSunTwo);
+        s += two ? "#define SUN_TWO 1\n" : "#define SUN_TWO 0\n";
+        s += kPsSun;
+    }
     for (int i = 0; i < 4; i++) {
         const TexInfo& t = k.tex[i];
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";

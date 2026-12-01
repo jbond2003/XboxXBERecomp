@@ -22,6 +22,9 @@ enum : uint8_t {
     kTexCrisp = 16,  // a target made larger for a silhouette laid on the world (g_boost): its alpha's edge is kept sharp
     kTexSun = 32,    // that target read by its depth (d3d::SunShadows): sunshadow() in place of its alpha
     kTexSunLight = 64,  // with kTexSun: the stage before holds the surface's baked light
+    // with kTexSun: the picture is in two, what moves on the stage and the kept part of what does not at t4, read as
+    // one (the nearer of the two at each texel)
+    kTexSunTwo = 128,
 };
 
 struct PixelKey {

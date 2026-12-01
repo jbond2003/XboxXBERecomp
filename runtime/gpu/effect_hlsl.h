@@ -260,6 +260,10 @@ inline constexpr const char* kAoSunConstants = "float4 fogcolor; float4 sunu; fl
 inline constexpr const char* kAoSunHlsl = R"(
 // the shadow picture's depth (d3d::SunShadows), stored reversed
 Texture2D<float> sundepth : register(t2);
+#ifdef SUN_TWO
+// its kept part, where the picture is in two (kTexSunTwo): the nearer of the two at each texel
+Texture2D<float> sunkept : register(t3);
+#endif
 // 1 where the sun reaches the pixel, from the shadow picture's depth: 3 x 3 texels 2 apart. sunu, sunv, sunz: the
 // view to the picture's u, v and depth; sunk: the share of the shade kept in the sun, the bias. 0 outside the picture,
 // coming in over a twentieth of it from its edges and far end.
@@ -275,7 +279,11 @@ float Sunlit(float2 pos) {
     float open = 0;
     for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
-            float held = sundepth.Load(int3(clamp(at + int2(x, y) * 2, int2(0, 0), most), 0));
+            int3 tap = int3(clamp(at + int2(x, y) * 2, int2(0, 0), most), 0);
+            float held = sundepth.Load(tap);
+#ifdef SUN_TWO
+            held = max(held, sunkept.Load(tap));
+#endif
             if (held <= limit) open += 1;
         }
     }
@@ -343,8 +351,8 @@ inline const std::string& AoNearHlsl() {
     static const std::string text = std::string(kAoHlsl) + kAoNearHlsl;
     return text;
 }
-// kAoHlsl, or with the sun's part
-inline const std::string& AoHlsl(bool sun) {
+// kAoHlsl, or with the sun's part, or that with the shadow picture in two
+inline const std::string& AoHlsl(bool sun, bool two = false) {
     static const std::string plain = kAoHlsl;
     static const std::string with = [] {
         std::string t = kAoHlsl;
@@ -352,7 +360,8 @@ inline const std::string& AoHlsl(bool sun) {
         if (at != std::string::npos) t.replace(at, std::strlen(kAoConstantsEnd), kAoSunConstants);
         return t + kAoSunHlsl;
     }();
-    return sun ? with : plain;
+    static const std::string with_two = "#define SUN_TWO 1\n" + with;
+    return sun ? (two ? with_two : with) : plain;
 }
 constexpr int kAoTargets = 2;
 constexpr int kAoConstants = 40;  // kAoHlsl's b1, and kAoSunConstants after it

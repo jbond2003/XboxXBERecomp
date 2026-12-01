@@ -196,6 +196,8 @@ struct ShrinkOptions {
 struct DrawTextures : StageInfo {
     D3D12_SHADER_RESOURCE_VIEW_DESC sv[4];
     ID3D12Resource* res[4];
+    bool two = false;                // a stage reads the shadow picture in two (kTexSunTwo): a fifth view, t4
+    ID3D12Resource* kept = nullptr;  // its kept part, none while the stage's picture holds everything
 };
 
 // what the last draw set on the command list, so the next one sets only what differs; anything else that sets them
@@ -442,6 +444,7 @@ private:
         ID3D12Resource* src = nullptr;    // the pass before
         ID3D12Resource* sun = nullptr;    // the shadow picture's depth (d3d::SunOcclusion), read by the last
         ID3D12Resource* lut = nullptr;    // CloudShadeHlsl(true)'s picture of the pattern
+        ID3D12Resource* kept = nullptr;   // with sun: the shadow picture's kept part (AoHlsl(true, true)), or none
         float step_x = 0;
         float step_y = 0;
     };
@@ -658,6 +661,10 @@ private:
     int sun_kept_i_ = 0;
     int sun_k_id_[2] = {-1, -1};  // the part each holds (d3d::SunPicture::id), -1 none
     bool sun_kept_ = false;   // a frame was made from the kept part, logged once
+    // the picture the world reads holds only what moves and the kept part is read beside it (kTexSunTwo); false while
+    // that picture holds everything
+    bool sun_two_ = false;
+    ID3D12Resource* SunKept();
     float sun_[4 * 5] = {};   // DrawConstants::sun
     int sun_keep_ = kSunWhole, sun_id_ = 0;  // d3d::SunPicture's, this frame
     bool sun_on_ = false;     // sent this frame
@@ -958,7 +965,7 @@ void D3D12Backend::CreateHeaps() {
 bool D3D12Backend::CreateRootSignature() {
     D3D12_DESCRIPTOR_RANGE ranges[2] = {};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[0].NumDescriptors = 4;
+    ranges[0].NumDescriptors = 5;  // the stages' four, and the shadow picture's kept part (kTexSunTwo)
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
     ranges[1].NumDescriptors = 4;
     D3D12_ROOT_PARAMETER params[4] = {};
@@ -1248,15 +1255,28 @@ void D3D12Backend::SunBegin() {
         if (sun_k_id_[sun_kept_i_] != sun_id_ && sun_k_id_[1 - sun_kept_i_] == sun_id_) sun_kept_i_ = 1 - sun_kept_i_;
         Target& kept = sun_k_[sun_kept_i_];
         if (kept.res && sun_k_id_[sun_kept_i_] == sun_id_) {
-            Transition(kept.res.Get(), kept.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            Transition(sun_w_.res.Get(), sun_w_.state, D3D12_RESOURCE_STATE_COPY_DEST);
-            cl_->CopyResource(sun_w_.res.Get(), kept.res.Get());
-            if (!sun_kept_) sun_kept_ = true, LOGR("d3d12: the shadow picture's still part is kept between frames");
+            // what moves alone in the picture the world reads, the kept part read beside it: no copy of it
+            clear(sun_w_);
+            sun_two_ = true;
+            if (!sun_kept_) {
+                sun_kept_ = true;
+                LOGR("d3d12: the shadow picture's still part is kept between frames, read beside what moves");
+            }
             return;
         }
         g_sun_static_lost.fetch_add(1, std::memory_order_relaxed);  // the title draws that part again
     }
     clear(sun_w_);
+    sun_two_ = false;
+}
+
+// The kept part to read beside the picture the world reads, ready to be read; null while that picture holds everything.
+// (In a frame that only adds to the part being made, kSunStill, both are as the last frame left them.)
+ID3D12Resource* D3D12Backend::SunKept() {
+    Target& kept = sun_k_[sun_kept_i_];
+    if (!sun_two_ || !kept.res) return nullptr;
+    Transition(kept.res.Get(), kept.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    return kept.res.Get();
 }
 
 void D3D12Backend::DropSunDepth() {
@@ -1268,6 +1288,7 @@ void D3D12Backend::DropSunDepth() {
         *t = Target{};
     }
     sun_k_id_[0] = sun_k_id_[1] = -1;
+    sun_two_ = false;
 }
 
 // a view from the free pool, cleared; false when the pool is empty
@@ -2209,7 +2230,7 @@ void D3D12Backend::AskPassShaders() {
         {kAoHlsl, "vs", vs}, {AoHlsl(false), "occlusion", ps}, {AoHlsl(false), "gtao", ps},
         {AoNearHlsl(), "occlusion_near", ps},
         {AoHlsl(false), "occlusion_blur", ps}, {AoHlsl(false), "occlusion_apply", ps},
-        {AoHlsl(true), "occlusion_apply_sun", ps},
+        {AoHlsl(true, true), "occlusion_apply_sun", ps},
         {kGunBlurHlsl, "vs", vs}, {kGunBlurHlsl, "gun_blur", ps}, {kDofHlsl, "vs", vs}, {kDofHlsl, "dof", ps},
         {SmaaHlsl(), "vs_edges", vs}, {SmaaHlsl(), "smaa_edges", ps}, {SmaaHlsl(), "vs_weights", vs},
         {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
@@ -2396,7 +2417,9 @@ ID3D12Resource* D3D12Backend::BindTargetTexture(const State& s, int stage, const
         if (!sun_begun_ && sun_keep_ != kSunStill) SunBegin();
         stages.rt[stage] = true;
         info.kind = kTex2D;
-        info.flags |= kTexTarget | kTexSun;
+        info.flags |= kTexTarget | kTexSun | kTexSunTwo;
+        stages.two = true;
+        stages.kept = SunKept();
         bool light = stage > 0 && stages.res[stage - 1] && stages.info[stage - 1].kind == kTex2D && !stages.rt[stage - 1];
         if (light) info.flags |= kTexSunLight;
         sv.Format = kSunDepthRead;
@@ -2896,11 +2919,21 @@ uint32_t D3D12Backend::EnsureViewSet(const DrawTextures& stages) {
         view_sets_frame_ = frame_;
     }
     uint64_t key = Hash(stages.sv, sizeof(stages.sv), Hash(stages.res, sizeof(stages.res)));
+    if (stages.two) key = Hash(&stages.kept, sizeof(stages.kept), key ^ 0x9E3779B97F4A7C15ull);
     auto it = view_sets_.find(key);
     if (it != view_sets_.end()) return it->second;
-    uint32_t slot = AllocSrvSlots(4);
+    uint32_t slot = AllocSrvSlots(stages.two ? 5 : 4);
     for (int i = 0; i < 4; i++) {
         dev_->CreateShaderResourceView(stages.res[i], &stages.sv[i], Cpu(srv_heap_.Get(), slot + i, srv_inc_));
+    }
+    if (stages.two) {
+        // (none: a view that reads 0, nothing nearer than the picture's far end)
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = kSunDepthRead;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        dev_->CreateShaderResourceView(stages.kept, &sv, Cpu(srv_heap_.Get(), slot + 4, srv_inc_));
     }
     view_sets_[key] = slot;
     return slot;
@@ -3542,6 +3575,7 @@ void D3D12Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
         lit.entry = "occlusion_apply_sun";
         lit.depth = depth;
         lit.sun = sun->res.Get();
+        lit.kept = SunKept();
         if (EnsureOcclusionPipeline(lit)) {
             down = lit;
         } else {
@@ -3672,7 +3706,7 @@ ID3D12PipelineState* D3D12Backend::EnsureOcclusionPipeline(const AoPass& a) {
     ID3DBlob* vs = Compile(kAoHlsl, "vs", "vs_5_0", vh);
     ID3DBlob* ps = a.shade  ? Compile(CloudShadeHlsl(a.lut != nullptr), a.entry, "ps_5_0", ph)
                    : a.held ? Compile(AoNearHlsl(), a.entry, "ps_5_0", ph)
-                            : Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", ph);
+                            : Compile(AoHlsl(a.sun != nullptr, true), a.entry, "ps_5_0", ph);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, a.out, a.samples);
     if (a.blend) {
@@ -3701,8 +3735,8 @@ bool D3D12Backend::OcclusionPass(const AoPass& a, float c[kAoConstants], const D
     ID3D12PipelineState* pso = EnsureOcclusionPipeline(a);
     if (!pso) return false;
     uint32_t slot = AllocSrvSlots(4);
-    ID3D12Resource* res[4] = {a.depth, a.src, a.sun, a.lut};
-    const DXGI_FORMAT fmt[4] = {kDepthRead, kAoFormat, kSunDepthRead, DXGI_FORMAT_R8G8_UNORM};
+    ID3D12Resource* res[4] = {a.depth, a.src, a.sun, a.lut ? a.lut : a.kept};
+    const DXGI_FORMAT fmt[4] = {kDepthRead, kAoFormat, kSunDepthRead, a.lut ? DXGI_FORMAT_R8G8_UNORM : kSunDepthRead};
     for (int i = 0; i < 4; i++) {
         D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
         sv.Format = res[i] ? fmt[i] : kBgra;
