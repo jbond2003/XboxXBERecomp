@@ -100,6 +100,9 @@ inline std::atomic<float> g_dof{0.0f};
 inline std::atomic<float> g_gun_blur{0.0f};
 // with g_gun_blur: where the blur ends for the gun in hand, in near planes of the gun's scene (0: the usual 30)
 inline std::atomic<float> g_gun_reach{0.0f};
+// with g_gun_blur: the aim point kept sharp. How far from the middle of the frame the blur starts, in half heights
+// (0: no such middle), for a gun whose rear sight is so near the eye that its depth alone would blur all of it
+inline std::atomic<float> g_gun_clear{0.0f};
 // A title holds SMAA off while this is set: its menus' text, drawn sharp, is softened by it
 inline std::atomic<bool> g_smaa_off{false};
 // A draw of the world whose shader or pipeline no session has made is left out of the frames, a few of them, while
