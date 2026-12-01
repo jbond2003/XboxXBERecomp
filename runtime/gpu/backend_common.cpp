@@ -917,7 +917,7 @@ void WriteFrameSave(const FrameSave& save, std::vector<uint8_t>& px, const char*
     LOGR("%s: frame saved as %s, %ux%u", api, save.path.filename().string().c_str(), w, bottom - top);
 }
 
-app::Renderer Renderer(app::Renderer setting) { return g_extension ? app::Renderer::D3D12 : setting; }
+app::Renderer Renderer(app::Renderer setting) { return g_extension || g_d3d12_only ? app::Renderer::D3D12 : setting; }
 
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
     switch (Renderer(setting)) {

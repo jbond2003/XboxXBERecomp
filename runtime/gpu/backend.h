@@ -96,7 +96,9 @@ std::unique_ptr<Backend> CreateVulkanBackend();
 bool D3D12Supported();
 // a Vulkan 1.3 device with what the Vulkan renderer needs
 bool VulkanSupported();
-// the renderer a setting gets: always Direct3D 12 with an extension, which is written for it
+// a title that offers Direct3D 12 alone sets this before its first frame: no setting, swap or giving way names another
+inline bool g_d3d12_only = false;
+// the renderer a setting gets: always Direct3D 12 with an extension, which is written for it, or for such a title
 app::Renderer Renderer(app::Renderer setting);
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting);  // Renderer(setting)'s backend
 // the same backend driven from a thread of its own: calls return once recorded
