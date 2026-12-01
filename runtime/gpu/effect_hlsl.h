@@ -286,6 +286,59 @@ float4 occlusion_apply_sun(float4 pos : SV_Position) : SV_Target {
     return float4(fogcolor.rgb * fogged * (1 - a), a);
 }
 )";
+// What the title holds near the eye, alone in its depth (d3d::OcclusionNear: a gun and the hands on it): kAoHlsl with
+// this first pass after it. A text of its own, as the sun's part is: the other passes stay as they were compiled, and
+// if this one does not compile the plain first pass is used. Such a model
+// is a few large flat sides: a normal worked out from the depth is one per side, and shading by it drew the hands'
+// sides as patches with lines between them and left the gun bare. So no normal here. Samples are taken in pairs, one
+// each side of the pixel along a line through it, and each gives the angle it rises toward the eye. On a flat
+// surface, however it is turned, the two angles cancel; where the surface is hollow between the two (a hand on a
+// stock, a sight on its base) they add up to how far the hollow is closed, and that is the shade. 6 lines, 4 pairs
+// on each, turned and shifted by the pixel's place in the 4 x 4 pattern (4 lines left faint spokes). opt.y is
+// doubled: held this near, the radius spans much of the view. Where nothing is drawn nothing is read, so the pass
+// costs by how much of the view the thing fills.
+inline constexpr const char* kAoNearHlsl = R"(
+static const float kNearFlat = 0.2;  // radians closed that still count as flat: the bends between a model's sides
+float2 occlusion_near(float4 pos : SV_Position) : SV_Target {
+    float3 c = View(pos.xy);
+    if (c.z > 0.98 * zp.x / zp.y) return float2(1, c.z);  // the cleared depth: nothing drawn here
+    float2 rad = opt.x * 0.5 * vp.zw / (proj.xy * c.z);
+    float k = min(1, opt.y * 2 / max(rad.x, rad.y));
+    float R = opt.x * k;
+    float3 v = normalize(-c);
+    int2 cell = int2(pos.xy) & 3;
+    float slice_noise = kDither[cell.y * 4 + cell.x] / 16;
+    float step_noise = kDither[cell.x * 4 + cell.y] / 16;
+    // how far each way the view reaches from the pixel: a pair is drawn in so both its samples are in the view
+    float2 room = min(pos.xy - vp.xy, vp.xy + vp.zw - pos.xy);
+    float shade = 0;
+    for (int s = 0; s < 6; s++) {
+        float phi = (s + slice_noise) * (kHalfPi / 3);
+        float2 omega = float2(cos(phi), -sin(phi)) * rad * k;
+        float2 fit = room / max(abs(omega), 1e-3);
+        omega *= min(1, min(fit.x, fit.y));
+        float lo = 2.5 / max(length(omega), 2.5);
+        float closed = 0;
+        for (int j = 0; j < 4; j++) {
+            float f = (j + step_noise) / 4;
+            float2 off = omega * lerp(lo, 1, f * f);
+            float3 d0 = View(pos.xy + off) - c;
+            float3 d1 = View(pos.xy - off) - c;
+            float2 len = max(float2(length(d0), length(d1)), 1e-4);
+            float2 up = float2(dot(d0, v), dot(d1, v)) / len;
+            // the nearer of the two is what stands over the pixel: it counts less the farther off it is
+            float w = saturate(2 - 2 * (up.x > up.y ? len.x : len.y) / R);
+            closed = max(closed, (asin(clamp(up.x, -1, 1)) + asin(clamp(up.y, -1, 1)) - kNearFlat) * w);
+        }
+        shade += saturate(closed / (kHalfPi * 2 - kNearFlat));
+    }
+    return float2(1 - shade / 6, c.z);
+}
+)";
+inline const std::string& AoNearHlsl() {
+    static const std::string text = std::string(kAoHlsl) + kAoNearHlsl;
+    return text;
+}
 // kAoHlsl, or with the sun's part
 inline const std::string& AoHlsl(bool sun) {
     static const std::string plain = kAoHlsl;

@@ -905,6 +905,7 @@ private:
     bool sun_works_ = false;      // one was, in some frame
     bool sun_failed_ = false;     // no depth target, or its shaders did not compile: the picture's alpha as before
     bool sun_shade_failed_ = false;  // the ambient occlusion's pass that reads it did not compile: the plain one
+    bool ao_near_failed_ = false;    // the pass for what is held near the eye did not compile: the plain one
     float sun_view_[4 * kSunViewRects] = {};  // d3d::SunOcclusion's
     bool sun_view_on_ = false;
     // Reflections and the new water (d3d::Reflections, d3d::Water), as the Direct3D 12 renderer has them: a frame's
@@ -3095,6 +3096,7 @@ void VulkanBackend::AskPassShaders() {
         {kBlitHlsl, "vs", vs}, {kBlitHlsl, "psmain", ps}, {kDepthHlsl, "vs", vs}, {kDepthHlsl, "psmain", ps},
         {kClearHlsl, "vs", vs}, {kClearHlsl, "psmain", ps},
         {kAoHlsl, "vs", vs}, {kAoHlsl, "occlusion", ps}, {kAoHlsl, "gtao", ps},
+        {AoNearHlsl(), "vs", vs}, {AoNearHlsl(), "occlusion_near", ps},
         {kAoHlsl, "occlusion_blur", ps}, {kAoHlsl, "occlusion_apply", ps},
         {AoHlsl(true), "vs", vs}, {AoHlsl(true), "occlusion_apply_sun", ps},
         {kGunBlurHlsl, "vs", vs}, {kGunBlurHlsl, "gun_blur", ps}, {kDofHlsl, "vs", vs}, {kDofHlsl, "dof", ps},
@@ -4138,7 +4140,7 @@ void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]
         fprintf(cap_.file, "%04u occlusion rt %08X ds %08X\n", cap_.i++, s.rt.data, s.zs.data);
     }
     LOG_FIRST(1, "vulkan: ambient occlusion %s %ux%u, radius %.1f, projection %.4f %.4f, view z %.6f / (depth - %.8f)",
-              p[6] ? "GTAO" : "SSAO", rt->w, rt->h, p[7], 1 / p[0], 1 / p[1], p[4], p[5]);
+              p[6] == 2 ? "near" : p[6] ? "GTAO" : "SSAO", rt->w, rt->h, p[7], 1 / p[0], 1 / p[1], p[4], p[5]);
     // b1 of kAoHlsl: proj, zp with the viewport's depth range and the stored depth reversed, vp, opt (its step written
     // per pass), fog, fog colour
     float zr = v.max_z - v.min_z;
@@ -4157,9 +4159,21 @@ void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]
         c[37] = sun_view_[13];
         c[39] = 1;
     }
-    PassDraw raw{kAoHlsl, "vs", p[6] ? "gtao" : "occlusion", &ao_[0], {&ds->img}, c, kAoConstants};
+    PassDraw raw{kAoHlsl, "vs", p[6] == 1 ? "gtao" : "occlusion", &ao_[0], {&ds->img}, c, kAoConstants};
     raw.scissor = &rect;
-    if (!DrawPass(raw)) return;
+    // what is held near the eye (d3d::OcclusionNear) has a first pass of its own
+    bool held_drawn = false;
+    if (p[6] == 2 && !ao_near_failed_) {
+        PassDraw held = raw;
+        held.hlsl = AoNearHlsl().c_str();
+        held.ps_entry = "occlusion_near";
+        held_drawn = DrawPass(held);
+        if (!held_drawn) {
+            ao_near_failed_ = true;  // the plain pass from here on
+            LOGE("vulkan: ambient occlusion's pass for the gun and hands was not made: they are shaded as the world is");
+        }
+    }
+    if (!held_drawn && !DrawPass(raw)) return;
     PassDraw across{kAoHlsl, "vs", "occlusion_blur", &ao_[1], {nullptr, &ao_[0]}, c, kAoConstants};
     across.scissor = &rect;
     c[kAoStepX] = 1;

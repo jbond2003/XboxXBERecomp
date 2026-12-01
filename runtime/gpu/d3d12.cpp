@@ -435,6 +435,7 @@ private:
         uint32_t samples = 1;  // of the target written
         bool blend = false;    // onto that target: colour * a + rgb
         bool shade = false;    // CloudShadeHlsl's one pass: colour * rgb * 2
+        bool held = false;     // AoNearHlsl's first pass
         D3D12_CPU_DESCRIPTOR_HANDLE rtv;
         ID3D12Resource* depth = nullptr;  // the scene's depth, read by the first pass
         ID3D12Resource* src = nullptr;    // the pass before
@@ -663,6 +664,7 @@ private:
     bool sun_works_ = false;  // one was, in some frame
     bool sun_failed_ = false;  // no depth target, or its shaders did not compile: the picture's alpha as before
     bool sun_shade_failed_ = false;  // the ambient occlusion's pass that reads it did not compile: the plain one
+    bool ao_near_failed_ = false;    // the pass for what is held near the eye did not compile: the plain one
     float sun_view_[4 * kSunViewRects] = {};  // d3d::SunOcclusion's
     bool sun_view_on_ = false;
     Target* SunDepth(Target& rt, bool clear = false);
@@ -2198,6 +2200,7 @@ void D3D12Backend::AskPassShaders() {
         {depth, "vs", vs}, {depth, "psmain", ps}, {depth_ms, "vs", vs}, {depth_ms, "psmain", ps},
         {kClearHlsl, "vs", vs}, {kClearHlsl, "psmain", ps},
         {kAoHlsl, "vs", vs}, {AoHlsl(false), "occlusion", ps}, {AoHlsl(false), "gtao", ps},
+        {AoNearHlsl(), "occlusion_near", ps},
         {AoHlsl(false), "occlusion_blur", ps}, {AoHlsl(false), "occlusion_apply", ps},
         {AoHlsl(true), "occlusion_apply_sun", ps},
         {kGunBlurHlsl, "vs", vs}, {kGunBlurHlsl, "gun_blur", ps}, {kDofHlsl, "vs", vs}, {kDofHlsl, "dof", ps},
@@ -3485,7 +3488,7 @@ void D3D12Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
         fprintf(cap_.file, "%04u occlusion rt %08X ds %08X\n", cap_.i++, s.rt.data, s.zs.data);
     }
     LOG_FIRST(1, "d3d12: ambient occlusion %s %ux%u, radius %.1f, projection %.4f %.4f, view z %.6f / (depth - %.8f)",
-              p[6] ? "GTAO" : "SSAO", rt->w, rt->h, p[7], 1 / p[0], 1 / p[1], p[4], p[5]);
+              p[6] == 2 ? "near" : p[6] ? "GTAO" : "SSAO", rt->w, rt->h, p[7], 1 / p[0], 1 / p[1], p[4], p[5]);
     // b1 of kAoHlsl: proj, zp with the viewport's depth range and the stored depth reversed, vp, opt (its step written per pass), fog, fog colour
     float zr = v.max_z - v.min_z;
     float w = float(rect.right - rect.left);
@@ -3509,6 +3512,21 @@ void D3D12Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
         Transition(sun->res.Get(), sun->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
     AoPass raw{.entry = p[6] ? "gtao" : "occlusion", .rtv = OcclusionView(0), .depth = depth};
+    if (p[6] == 2) {
+        // what is held near the eye (d3d::OcclusionNear) has a first pass of its own
+        raw.entry = "occlusion";
+        if (!ao_near_failed_) {
+            AoPass held = raw;
+            held.entry = "occlusion_near";
+            held.held = true;
+            if (EnsureOcclusionPipeline(held)) {
+                raw = held;
+            } else {
+                ao_near_failed_ = true;  // the plain pass from here on
+                LOGE("d3d12: ambient occlusion's pass for the gun and hands was not made: they are shaded as the world is");
+            }
+        }
+    }
     AoPass across{.entry = "occlusion_blur", .rtv = OcclusionView(1), .src = ao_[0].Get(), .step_x = 1};
     AoPass down{.entry = "occlusion_apply", .out = rt->fmt, .samples = Ms(*rt), .blend = true,
                 .rtv = Cpu(rtv_heap_.Get(), rt->view, rtv_inc_), .src = ao_[1].Get(), .step_y = 1};
@@ -3622,8 +3640,9 @@ ID3D12PipelineState* D3D12Backend::EnsureOcclusionPipeline(const AoPass& a) {
     if (pso) return pso.Get();
     uint64_t vh, ph;
     ID3DBlob* vs = Compile(kAoHlsl, "vs", "vs_5_0", vh);
-    ID3DBlob* ps = a.shade ? Compile(CloudShadeHlsl(), a.entry, "ps_5_0", ph)
-                           : Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", ph);
+    ID3DBlob* ps = a.shade  ? Compile(CloudShadeHlsl(), a.entry, "ps_5_0", ph)
+                   : a.held ? Compile(AoNearHlsl(), a.entry, "ps_5_0", ph)
+                            : Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", ph);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, a.out, a.samples);
     if (a.blend) {
