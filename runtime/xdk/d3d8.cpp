@@ -1618,6 +1618,47 @@ void Clouds(const float* m, const float* view, const Sky& sky) {
     p[31] = sky.wind[1];
     g_backend->Clear(g_state, gpu::kSkyRects, reinterpret_cast<const uint8_t*>(p), gpu::kClearSky, 0, 0, 0);
 }
+
+// sent as p: 1 / the projection's x and y scale, its x and y centre; view z = p[4] / (depth - p[5]), 1 / the sheet's
+// size, 1 with the occlusion's picture; the view matrix's three rows of three, the fourth of each row: the most the
+// clouds darken, how much of the colour shade takes, the fog's most; the fog's two, where the eye's shadow falls on
+// the sheet; the colour, what the clouds' edge is cut at; a shadow's fall to the side for each unit of height, 1 for
+// the gun's scene, a spare; the drift, two spare
+void CloudShade(const float* m, const float* view, const Shade& shade) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    bool perspective = m[11] == 1.0f && m[15] == 0.0f;
+    if (!g_backend || !perspective || !m[0] || !m[5] || !(shade.size > 1)) return;
+    // (no shadows and no shade to colour: nothing to draw)
+    if (!(shade.clouds > 0) && !(shade.occlusion && shade.tint_most > 0)) return;
+    Walk(Dev(kDevPush));  // what the title pushed itself is drawn first
+    float p[4 * gpu::kShadeRects] = {1 / m[0], 1 / m[5], m[8], m[9], m[14], m[10], 1 / shade.size, shade.occlusion ? 1.0f : 0.0f};
+    const float last[3] = {shade.clouds, shade.tint_most, shade.fog[2]};
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) p[8 + r * 4 + c] = view[r * 4 + c];
+        p[8 + r * 4 + 3] = last[r];
+    }
+    // the eye's place in the world (the view's fourth row turned back), and where the sun's ray through it meets level
+    // ground: a low sun's shadows fall far, no further than from a sun 5 degrees up
+    float eye[3], fall[2] = {};
+    for (int k = 0; k < 3; k++) eye[k] = -(view[12] * view[k * 4] + view[13] * view[k * 4 + 1] + view[14] * view[k * 4 + 2]);
+    if (shade.sun[0] * shade.sun[0] + shade.sun[1] * shade.sun[1] + shade.sun[2] * shade.sun[2] > 0.5f) {
+        float up = std::max(shade.sun[2], 0.087f);
+        fall[0] = shade.sun[0] / up;
+        fall[1] = shade.sun[1] / up;
+    }
+    p[20] = shade.fog[0];
+    p[21] = shade.fog[1];
+    p[22] = (eye[0] - fall[0] * eye[2]) / shade.size;
+    p[23] = (eye[1] - fall[1] * eye[2]) / shade.size;
+    for (int c = 0; c < 3; c++) p[24 + c] = shade.tint[c];
+    p[27] = shade.cover;
+    p[28] = fall[0];
+    p[29] = fall[1];
+    p[30] = shade.at_eye ? 1.0f : 0.0f;
+    p[32] = shade.drift[0];
+    p[33] = shade.drift[1];
+    g_backend->Clear(g_state, gpu::kShadeRects, reinterpret_cast<const uint8_t*>(p), gpu::kClearShade, 0, 0, 0);
+}
 }  // namespace d3d
 
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {

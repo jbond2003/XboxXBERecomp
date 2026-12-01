@@ -109,4 +109,21 @@ struct Sky {
 };
 void Clouds(const float* m, const float* view, const Sky& sky);
 
+// The shadows of those clouds on the scene just drawn, and the sky's colour in its shade: one pass over the scene
+// from its depth, to be called when its solid things are drawn and its see-through ones are not yet, after Occlusion
+// where that is called. m, view: as Clouds takes them, this scene's. Drawn only in a frame whose sky got the clouds.
+struct Shade {
+    float clouds;     // the most the clouds' shadows darken, 0 for none
+    float size;       // the size of the shadows' sheet in the world: about the width of one cloud's shadow
+    float cover;      // Sky::cover
+    float drift[2];   // how far the sheet has drifted, in its sizes
+    float sun[3];     // Sky::sun: the shadows fall along it
+    float tint[3];    // the colour shade takes: the sky's with its brightness taken out, about 1 each
+    float tint_most;  // how much of it a full shade takes, 0 for none
+    float fog[3];     // as Occlusion's: fogged pixels are left as they are
+    bool occlusion;   // Occlusion was called for this scene just before: its shade takes the colour too
+    bool at_eye;      // the scene is the gun's: all of it is shaded as the place the eye stands at
+};
+void CloudShade(const float* m, const float* view, const Shade& shade);
+
 }  // namespace d3d

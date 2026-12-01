@@ -76,6 +76,11 @@ std::string MirrorHlsl();
 // the renderer's clouds, the sun and its glow, by night the stars and the moon's glow, to be laid over the dome with
 // (one, 1 - alpha).
 std::string SkyHlsl();
+// One draw over a scene whose sky has those clouds (d3d::CloudShade): their shadows on the world from the scene's
+// depth (t0), and the sky's colour in that shade and in the occlusion's (t1). The pixel shader is main, vs draws the
+// whole target; its own constants at b1, as its comment lists them; to be blended (destination colour, source
+// colour): twice the product.
+std::string CloudShadeHlsl();
 // the geometry shader that draws a point as its console pixel
 std::string PointHlsl();
 

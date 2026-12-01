@@ -27,6 +27,9 @@ enum : uint32_t {
     kClearMirror = 0x800,
     // Not a D3DCLEAR value: this frame's sky is drawn with the renderer's clouds (d3d::Clouds), kSkyRects of floats
     kClearSky = 0x1000,
+    // Not a D3DCLEAR value: the clouds' shadows and the sky's colour in the shade are laid over the scene
+    // (d3d::CloudShade), kShadeRects of floats
+    kClearShade = 0x2000,
 };
 constexpr uint32_t kOcclusionRects = 4;
 constexpr uint32_t kSunRects = 6;
@@ -35,6 +38,7 @@ enum SunKeep : int { kSunWhole = 0, kSunMoving = 1, kSunStill = 2 };
 constexpr uint32_t kSunViewRects = 4;
 constexpr uint32_t kMirrorRects = 20;
 constexpr uint32_t kSkyRects = 10;
+constexpr uint32_t kShadeRects = 9;
 
 class Backend {
 public:
