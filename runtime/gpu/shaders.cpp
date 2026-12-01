@@ -1592,7 +1592,8 @@ std::string SkyHlsl() {
 //   the most the clouds darken
 //   sun: x, y how far a shadow falls to the side for each unit of height, z 1 for a scene shaded all as the eye's
 //   place is (the gun's), w how much of the sky's colour a full shade takes
-//   cloud: x what the clouds' edge is cut at, z, w how far the sheet has drifted
+//   cloud: x what the clouds' edge is cut at, y how wide a shadow's edge is (in the cloud's thickness, 0 to 1), z, w
+//   how far the sheet has drifted
 //   tint: the sky's colour with its brightness taken out, w the most fog a pixel may have
 const char* kShadeHead = R"(
 cbuffer S : register(b1) { float4 proj; float4 zp; float4 vp; float4 opt; float4 wx; float4 wy; float4 wz; float4 sun; float4 cloud; float4 tint; };
@@ -1628,7 +1629,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         float2 q = g * 0.9 + float2(3, 1) + cloud.zw;
         float2 curl = float2(SkyCloud(q * 0.7 + float2(3.1, -1.7), 3), SkyCloud(q * 0.7 + float2(-8.2, 5.3), 3)) - 0.5;
         float n = SkyCloud(q + curl * 0.7, 3);
-        shade = smoothstep(cloud.x - 0.02, cloud.x + 0.24, n) * 0.95;
+        shade = smoothstep(cloud.x, cloud.x + cloud.y, n);
     }
     // in the open a little more light than the title's, under cloud less
     float light = lerp(1 + most * 0.2, 1 - most, shade);

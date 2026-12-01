@@ -1623,7 +1623,7 @@ void Clouds(const float* m, const float* view, const Sky& sky) {
 // size, 1 with the occlusion's picture; the view matrix's three rows of three, the fourth of each row: the most the
 // clouds darken, how much of the colour shade takes, the fog's most; the fog's two, where the eye's shadow falls on
 // the sheet; the colour, what the clouds' edge is cut at; a shadow's fall to the side for each unit of height, 1 for
-// the gun's scene, a spare; the drift, two spare
+// the gun's scene, how wide a shadow's edge is; the drift, two spare
 void CloudShade(const float* m, const float* view, const Shade& shade) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     bool perspective = m[11] == 1.0f && m[15] == 0.0f;
@@ -1655,6 +1655,7 @@ void CloudShade(const float* m, const float* view, const Shade& shade) {
     p[28] = fall[0];
     p[29] = fall[1];
     p[30] = shade.at_eye ? 1.0f : 0.0f;
+    p[31] = std::max(shade.soft, 0.01f);
     p[32] = shade.drift[0];
     p[33] = shade.drift[1];
     g_backend->Clear(g_state, gpu::kShadeRects, reinterpret_cast<const uint8_t*>(p), gpu::kClearShade, 0, 0, 0);

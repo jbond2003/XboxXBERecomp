@@ -116,6 +116,7 @@ struct Shade {
     float clouds;     // the most the clouds' shadows darken, 0 for none
     float size;       // the size of the shadows' sheet in the world: about the width of one cloud's shadow
     float cover;      // Sky::cover
+    float soft;       // how wide a shadow's edge is: about 0.05 crisp to 0.3 soft
     float drift[2];   // how far the sheet has drifted, in its sizes
     float sun[3];     // Sky::sun: the shadows fall along it
     float tint[3];    // the colour shade takes: the sky's with its brightness taken out, about 1 each
