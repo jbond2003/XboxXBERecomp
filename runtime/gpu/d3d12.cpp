@@ -434,6 +434,7 @@ private:
         DXGI_FORMAT out = kAoFormat;
         uint32_t samples = 1;  // of the target written
         bool blend = false;    // onto that target: colour * a + rgb
+        bool shade = false;    // CloudShadeHlsl's one pass: colour * rgb * 2
         D3D12_CPU_DESCRIPTOR_HANDLE rtv;
         ID3D12Resource* depth = nullptr;  // the scene's depth, read by the first pass
         ID3D12Resource* src = nullptr;    // the pass before
@@ -442,6 +443,7 @@ private:
         float step_y = 0;
     };
     void Occlusion(const State& s, const float p[4 * kOcclusionRects]);
+    void CloudShade(const State& s, const float p[4 * kShadeRects]);
     bool EnsureOcclusionTargets(uint32_t w, uint32_t h);
     ID3D12PipelineState* EnsureOcclusionPipeline(const AoPass& a);
     bool OcclusionPass(const AoPass& a, float c[kAoConstants], const D3D12_RECT& rect, uint32_t w, uint32_t h);
@@ -712,6 +714,12 @@ private:
     SkyView sky_v_;
     float sky_[10][4] = {};              // DrawConstants::sky
     uint64_t sky_drawn_ = UINT64_MAX;    // presents_ of the last frame whose dome got the clouds: its layers are left out
+    // the last scene that got its occlusion: the frame (presents_), its depth and the draws counted then (dof_draws_).
+    // While all three stand nothing was drawn since: ao_[1] holds that scene's shade and the depth's copy still holds
+    uint64_t ao_frame_ = UINT64_MAX;
+    const Target* ao_ds_ = nullptr;
+    uint32_t ao_draws_ = 0;
+    int shade_said_ = 0;  // the log has said the clouds' shade is drawn (1) or could not be (2)
     ID3DBlob* sky_ps_ = nullptr;
     uint64_t sky_ph_ = 0;
     bool sky_failed_ = false;  // its shader did not compile: the title's sky is drawn as it is
@@ -2196,7 +2204,8 @@ void D3D12Backend::AskPassShaders() {
         {SmaaHlsl(), "vs_edges", vs}, {SmaaHlsl(), "smaa_edges", ps}, {SmaaHlsl(), "vs_weights", vs},
         {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
         {kHdrHlsl, "vs", vs}, {kHdrHlsl, "hdr_mix", ps}, {kHdrHlsl, "hdr10", ps},
-        {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {PointHlsl(), "main", "gs_5_0"},
+        {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {CloudShadeHlsl(), "main", ps},
+        {PointHlsl(), "main", "gs_5_0"},
         {SpriteHlsl(), "main", "gs_5_0"},
     };
     std::lock_guard lock(warm_lock_);
@@ -3523,7 +3532,65 @@ void D3D12Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
     if (!OcclusionPass(across, c, rect, rt->w, rt->h)) return;
     Transition(ao_[1].Get(), ao_state_[1], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Transition(rt->res.Get(), rt->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    if (OcclusionPass(down, c, rect, rt->w, rt->h)) rt->drawn = true;
+    if (OcclusionPass(down, c, rect, rt->w, rt->h)) {
+        rt->drawn = true;
+        ao_frame_ = presents_;
+        ao_ds_ = ds;
+        ao_draws_ = dof_draws_;
+    }
+}
+
+// The clouds' shadows over the scene just drawn, and the sky's colour in its shade (d3d::CloudShade): one pass that
+// multiplies the colour, from the scene's depth and, where the occlusion was laid just before, its picture. Only in a
+// frame whose sky got the clouds: the shadows are those clouds'.
+void D3D12Backend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
+    if (sky_drawn_ != presents_ || ext_) return;
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || ds->w != rt->w || ds->h != rt->h) return;
+    const Viewport& v = s.viewport;
+    float sc = float(rt->w) / float(rt->gw);
+    D3D12_RECT rect;
+    rect.left = std::clamp<LONG>(LONG(float(v.x) * sc), 0, LONG(rt->w));
+    rect.top = std::clamp<LONG>(LONG(float(v.y) * sc), 0, LONG(rt->h));
+    rect.right = std::clamp<LONG>(LONG(float(v.x + v.w) * sc), 0, LONG(rt->w));
+    rect.bottom = std::clamp<LONG>(LONG(float(v.y + v.h) * sc), 0, LONG(rt->h));
+    if (rect.right <= rect.left || rect.bottom <= rect.top || v.max_z <= v.min_z) return;
+    if (cap_.file) {
+        CapStep(s.rt);
+        fprintf(cap_.file, "%04u cloud shade rt %08X ds %08X\n", cap_.i++, s.rt.data, s.zs.data);
+    }
+    // the occlusion was laid on this scene just before: its picture is this scene's and its copy of the depth holds
+    bool after = ao_frame_ == presents_ && ao_ds_ == ds && ao_draws_ == dof_draws_;
+    bool occluded = p[7] > 0.5f && after && ao_[1] && ao_w_ == rt->w && ao_h_ == rt->h;
+    // b1 of CloudShadeHlsl: the depth as Occlusion gives it, the rest as sent
+    float zr = v.max_z - v.min_z;
+    float past = float(1.0 - (double(v.min_z) + double(p[5]) * double(zr)));
+    float c[kAoConstants] = {p[0], p[1], p[2], p[3], p[4] * zr, past, p[20], p[21],
+                             float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top),
+                             p[6], occluded ? 1.0f : 0.0f, 0, 0,
+                             p[8], p[9], p[10], p[22], p[12], p[13], p[14], p[23], p[16], p[17], p[18], p[11],
+                             p[28], p[29], p[30], p[15], p[27], 0, p[32], p[33],
+                             p[24], p[25], p[26], p[19]};
+    ID3D12Resource* depth = after && ds->fb ? ds->fb.Get() : Feedback(*ds);  // a single sample copy to read
+    if (!depth) return;
+    Transition(ds->fb.Get(), ds->fb_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    AoPass pass{.entry = "main", .out = rt->fmt, .samples = Ms(*rt), .blend = true, .shade = true,
+                .rtv = Cpu(rtv_heap_.Get(), rt->view, rtv_inc_), .depth = depth,
+                .src = occluded ? ao_[1].Get() : nullptr};
+    bound_rt_ = bound_ds_ = nullptr;
+    Transition(rt->res.Get(), rt->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bool drawn = OcclusionPass(pass, c, rect, rt->w, rt->h);
+    if (drawn) rt->drawn = true;
+    if (shade_said_ != (drawn ? 1 : 2)) {
+        shade_said_ = drawn ? 1 : 2;
+        if (drawn) {
+            LOGR("d3d12: the clouds' shadows are on, %ux%u (the most %.2f, the sky's colour %.2f %.2f %.2f)", rt->w, rt->h,
+                 p[11], p[24], p[25], p[26]);
+        } else {
+            LOGE("d3d12: the clouds' shadows could not be drawn: their shader was not made");
+        }
+    }
 }
 
 bool D3D12Backend::EnsureOcclusionTargets(uint32_t w, uint32_t h) {
@@ -3549,13 +3616,14 @@ bool D3D12Backend::EnsureOcclusionTargets(uint32_t w, uint32_t h) {
 }
 
 ID3D12PipelineState* D3D12Backend::EnsureOcclusionPipeline(const AoPass& a) {
-    uint64_t bits = uint64_t(a.out) | uint64_t(a.blend) << 32 | uint64_t(a.samples) << 40;
+    uint64_t bits = uint64_t(a.out) | uint64_t(a.blend) << 32 | uint64_t(a.samples) << 40 | uint64_t(a.shade) << 48;
     uint64_t key = Hash(a.entry, std::strlen(a.entry), Hash(kAoHlsl, std::strlen(kAoHlsl), bits));
     auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
     uint64_t vh, ph;
     ID3DBlob* vs = Compile(kAoHlsl, "vs", "vs_5_0", vh);
-    ID3DBlob* ps = Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", ph);
+    ID3DBlob* ps = a.shade ? Compile(CloudShadeHlsl(), a.entry, "ps_5_0", ph)
+                           : Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", ph);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, a.out, a.samples);
     if (a.blend) {
@@ -3568,6 +3636,11 @@ ID3D12PipelineState* D3D12Backend::EnsureOcclusionPipeline(const AoPass& a) {
         b.DestBlendAlpha = D3D12_BLEND_ONE;
         b.BlendOp = D3D12_BLEND_OP_ADD;
         b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        if (a.shade) {
+            // dst = dst * src * 2: a half leaves the colour as it is, more lights it
+            b.SrcBlend = D3D12_BLEND_DEST_COLOR;
+            b.DestBlend = D3D12_BLEND_SRC_COLOR;
+        }
     }
     if (!MakePassPipeline(key, d, vh, ph, pso)) return nullptr;
     return pso.Get();
@@ -3736,6 +3809,14 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
             float p[4 * kOcclusionRects];
             std::memcpy(p, rects, sizeof(p));
             Occlusion(s, p);
+        }
+        return;
+    }
+    if (flags & kClearShade) {
+        if (count == kShadeRects && rects) {
+            float p[4 * kShadeRects];
+            std::memcpy(p, rects, sizeof(p));
+            CloudShade(s, p);
         }
         return;
     }

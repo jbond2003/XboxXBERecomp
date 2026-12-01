@@ -1491,7 +1491,7 @@ namespace {
 //   [6] the glow's colour, w how much of the dome it hides at its middle
 //   [7] [8] [9] the clouds' colour in shade, their colour, and where they are lit; w: [7] [8] how far they drift a
 //   second along the world's x and y
-const char* kSky = R"(
+const char* kSkyNoise = R"(
 // a number from 0 to 1 for a place on a grid
 float SkyHash(float2 p) {
     float3 q = frac(float3(p.x, p.y, p.x) * 0.1031);
@@ -1517,7 +1517,8 @@ float SkyCloud(float2 p, int sizes) {
     }
     return sum / all;
 }
-// A sheet of cloud over the player, bent down a little towards the horizon. d: the way looked along in the world;
+)";
+const char* kSky = R"(// A sheet of cloud over the player, bent down a little towards the horizon. d: the way looked along in the world;
 // lit: the level way to the sun; at: where the sheet has drifted to. x: how thick it is here (0 to 1), y: how much of
 // the sun's light this part of it gets, z: the cloud before its edge is cut.
 float3 SkySheet(float3 d, float2 lit, float scale, float cover, float soft, float2 at, float warp) {
@@ -1650,7 +1651,71 @@ std::string SkyHlsl() {
         s.replace(end, std::strlen(kConstantsEnd),
                   "    float4 zparams;\n    float4 sun[5];\n    float4 mirror[26];\n    float4 sky[10];\n};\n");
     }
-    return s + kSky;
+    return s + kSkyNoise + kSky;
+}
+
+// The clouds' shadows on the world and the sky's colour in its shade (d3d::CloudShade): one draw over the scene that
+// multiplies its colour (the blend doubles what is returned: 0.5 leaves a pixel as it is). The shadows are the sky's
+// first sheet of cloud (kSky) laid over the ground, smaller, drifting the same way.
+//   proj: 1 / the projection's x and y scale, its x and y centre      vp: the viewport in target pixels
+//   zp: view z = x / (y - stored depth); z, w: the fog, its share = z * view z + w
+//   opt: x 1 / the size of the shadows' sheet in the world, y 1 when the occlusion's picture is there (t1)
+//   wx, wy, wz: the world's x, y and z axes in view space; w: where the eye's own shadow falls on the sheet (x, y),
+//   the most the clouds darken
+//   sun: x, y how far a shadow falls to the side for each unit of height, z 1 for a scene shaded all as the eye's
+//   place is (the gun's), w how much of the sky's colour a full shade takes
+//   cloud: x what the clouds' edge is cut at, z, w how far the sheet has drifted
+//   tint: the sky's colour with its brightness taken out, w the most fog a pixel may have
+const char* kShadeHead = R"(
+cbuffer S : register(b1) { float4 proj; float4 zp; float4 vp; float4 opt; float4 wx; float4 wy; float4 wz; float4 sun; float4 cloud; float4 tint; };
+// the depth as the renderer stores it: reversed, 1 at the near clip
+Texture2D<float> depth : register(t0);
+Texture2D<float2> ao : register(t1);
+// (the whole target in one triangle, for a renderer that takes a pass's two shaders from one text)
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 t = float2((id << 1) & 2, id & 2);
+    return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+)";
+const char* kShade = R"(
+float4 main(float4 pos : SV_Position) : SV_Target {
+    int2 p = clamp(int2(pos.xy), int2(vp.xy), int2(vp.xy + vp.zw) - 1);
+    float raw = depth.Load(int3(p, 0));
+    float z = zp.x / (zp.y - raw);
+    float end = zp.x / zp.y;
+    // (the sky has no depth: it is left as it is)
+    if (!(z > 0) || z > end * 0.995) return float4(0.5, 0.5, 0.5, 1);
+    float2 ndc = (p + 0.5 - vp.xy) / vp.zw * float2(2, -2) + float2(-1, 1);
+    float3 v = float3((ndc - proj.zw) * proj.xy * z, z);
+    // the pixel's place from the eye, in the world's directions
+    float3 rel = float3(dot(v, wx.xyz), dot(v, wy.xyz), dot(v, wz.xyz)) * (1 - sun.z);
+    float fogged = min(saturate(zp.z * z + zp.w), tint.w);
+    float shade = 0;
+    float most = wz.w;
+    [branch] if (most > 0.001) {
+        // where the sun's ray through the pixel meets level ground, on the sheet: what stands up is shaded with the
+        // ground its shadow falls on
+        float2 g = float2(wx.w, wy.w) + (rel.xy - sun.xy * rel.z) * opt.x;
+        // the sky's first sheet there, with its curl; fewer sizes of it: a cloud's shadow has no fine edge
+        float2 q = g * 0.9 + float2(3, 1) + cloud.zw;
+        float2 curl = float2(SkyCloud(q * 0.7 + float2(3.1, -1.7), 3), SkyCloud(q * 0.7 + float2(-8.2, 5.3), 3)) - 0.5;
+        float n = SkyCloud(q + curl * 0.7, 3);
+        shade = smoothstep(cloud.x - 0.02, cloud.x + 0.24, n) * 0.95;
+    }
+    // in the open a little more light than the title's, under cloud less
+    float light = lerp(1 + most * 0.2, 1 - most, shade);
+    // shade is lit by the sky: the clouds' and, where the picture is there, the occlusion's
+    float dim = shade * saturate(most * 3);
+    if (opt.y > 0.5) dim = max(dim, saturate((1 - ao.Load(int3(p, 0)).x) * 1.5));
+    float3 f = light * lerp(float3(1, 1, 1), tint.rgb, dim * sun.w);
+    // (the fog is already drawn over the pixel: its share stays as it is)
+    f = lerp(f, float3(1, 1, 1), fogged);
+    return float4(saturate(f * 0.5), 1);
+}
+)";
+
+std::string CloudShadeHlsl() {
+    return std::string(kShadeHead) + kSkyNoise + kShade;
 }
 
 std::string PointHlsl() {

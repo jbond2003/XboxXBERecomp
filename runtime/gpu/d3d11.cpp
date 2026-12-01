@@ -254,6 +254,7 @@ struct PassDraw {
     size_t count;
     float blend = -1;
     bool shade = false;
+    bool twice = false;  // colour * rgb * 2, alpha kept
     const RECT* scissor = nullptr;
 };
 
@@ -425,6 +426,7 @@ private:
         uint32_t stencil;
     };
     void Occlusion(const State& s, const float p[4 * kOcclusionRects]);
+    void CloudShade(const State& s, const float p[4 * kShadeRects]);
     Target* SunDepth(Target& rt, bool clear = false);
     bool MakeSunDepth(Target& t, const Target& rt);
     void SunBegin();
@@ -517,6 +519,7 @@ private:
     ComPtr<ID3D11BlendState> over_blend_;
     ComPtr<ID3D11BlendState> factor_blend_;  // by the blend factor: DrawPass's blend
     ComPtr<ID3D11BlendState> shade_blend_;   // colour * a + rgb, alpha kept: DrawPass's shade
+    ComPtr<ID3D11BlendState> twice_blend_;   // colour * rgb * 2, alpha kept: DrawPass's twice
     ComPtr<ID3D11BlendState> channel_blend_[16];  // by colour write mask
     ComPtr<ID3D11SamplerState> blit_samplers_[4];  // linear at slot 0, point at 1 to 3
     std::unordered_map<uint64_t, Pass> passes_;
@@ -657,6 +660,12 @@ private:
     SkyView sky_v_;
     float sky_[10][4] = {};              // DrawConstants::sky
     uint64_t sky_drawn_ = UINT64_MAX;    // presents_ of the last frame whose dome got the clouds: its layers are left out
+    // the last scene that got its occlusion: the frame (presents_), its depth and the draws counted then (dof_draws_).
+    // While all three stand nothing was drawn since: ao_[1] holds that scene's shade
+    uint64_t ao_frame_ = UINT64_MAX;
+    const Target* ao_ds_ = nullptr;
+    uint32_t ao_draws_ = 0;
+    int shade_said_ = 0;  // the log has said the clouds' shade is drawn (1) or could not be (2)
     ID3DBlob* sky_ps_ = nullptr;
     uint64_t sky_ph_ = 0;
     bool sky_failed_ = false;  // its shader did not compile: the title's sky is drawn as it is
@@ -908,6 +917,9 @@ void D3D11Backend::CreatePassStates() {
     b.SrcBlendAlpha = D3D11_BLEND_ZERO;
     b.DestBlendAlpha = D3D11_BLEND_ONE;
     dev_->CreateBlendState(&bd, &shade_blend_);
+    b.SrcBlend = D3D11_BLEND_DEST_COLOR;
+    b.DestBlend = D3D11_BLEND_SRC_COLOR;
+    dev_->CreateBlendState(&bd, &twice_blend_);
     // D3DCLEAR_TARGET_R/G/B/A are bits 4 to 7, Direct3D's write mask has the same order
     for (uint8_t mask = 0; mask < 16; mask++) {
         D3D11_BLEND_DESC cd{};
@@ -1172,7 +1184,8 @@ void D3D11Backend::AskPassShaders() {
         {SmaaHlsl(), "vs_edges", vs}, {SmaaHlsl(), "smaa_edges", ps}, {SmaaHlsl(), "vs_weights", vs},
         {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
         {kHdrHlsl, "vs", vs}, {kHdrHlsl, "hdr_mix", ps}, {kHdrHlsl, "hdr10", ps},
-        {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {PointHlsl(), "main", kCodeOnly},
+        {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {CloudShadeHlsl(), "vs", vs},
+        {CloudShadeHlsl(), "main", ps}, {PointHlsl(), "main", kCodeOnly},
         {SpriteHlsl(), "main", kCodeOnly},
     };
     std::lock_guard lock(warm_lock_);
@@ -1366,6 +1379,7 @@ bool D3D11Backend::DrawPass(const PassDraw& d) {
         ctx_->OMSetBlendState(factor_blend_.Get(), f, 0xFFFFFFFF);
     }
     if (d.shade) ctx_->OMSetBlendState(shade_blend_.Get(), nullptr, 0xFFFFFFFF);
+    if (d.twice) ctx_->OMSetBlendState(twice_blend_.Get(), nullptr, 0xFFFFFFFF);
     if (d.scissor) ctx_->RSSetScissorRects(1, d.scissor);
     ctx_->Draw(3, 0);
     ctx_->PSSetShaderResources(0, 4, none);
@@ -2901,6 +2915,14 @@ void D3D11Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         }
         return;
     }
+    if (flags & kClearShade) {
+        if (count == kShadeRects && rects) {
+            float p[4 * kShadeRects];
+            std::memcpy(p, rects, sizeof(p));
+            CloudShade(s, p);
+        }
+        return;
+    }
     DepthOfFieldStep(s, flags);
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
@@ -2983,12 +3005,67 @@ void D3D11Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
         lit.src[2] = sun->srv.Get();
         if (DrawPass(lit)) {
             rt->drawn = true;
+            ao_frame_ = presents_, ao_ds_ = ds, ao_draws_ = dof_draws_;
             return;
         }
         sun_shade_failed_ = true;  // the plain pass from here on
         LOGE("d3d11: ambient occlusion cannot read the shadow picture's depth: it shades the same in sun and shade");
     }
-    if (DrawPass(down)) rt->drawn = true;
+    if (DrawPass(down)) {
+        rt->drawn = true;
+        ao_frame_ = presents_, ao_ds_ = ds, ao_draws_ = dof_draws_;
+    }
+}
+
+// The clouds' shadows over the scene just drawn, and the sky's colour in its shade (d3d::CloudShade): one pass that
+// multiplies the colour, from the scene's depth and, where the occlusion was laid just before, its picture. Only in a
+// frame whose sky got the clouds: the shadows are those clouds'.
+void D3D11Backend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
+    static const std::string hlsl = CloudShadeHlsl();
+    if (sky_drawn_ != presents_) return;
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || ds->w != rt->w || ds->h != rt->h) return;
+    const Viewport& v = s.viewport;
+    float sc = float(rt->w) / float(rt->gw);
+    RECT rect;
+    rect.left = std::clamp<LONG>(LONG(float(v.x) * sc), 0, LONG(rt->w));
+    rect.top = std::clamp<LONG>(LONG(float(v.y) * sc), 0, LONG(rt->h));
+    rect.right = std::clamp<LONG>(LONG(float(v.x + v.w) * sc), 0, LONG(rt->w));
+    rect.bottom = std::clamp<LONG>(LONG(float(v.y + v.h) * sc), 0, LONG(rt->h));
+    if (rect.right <= rect.left || rect.bottom <= rect.top || v.max_z <= v.min_z) return;
+    if (cap_.file) {
+        CapStep(s.rt);
+        fprintf(cap_.file, "%04u cloud shade rt %08X ds %08X\n", cap_.i++, s.rt.data, s.zs.data);
+    }
+    // the occlusion was laid on this scene just before: its picture is this scene's
+    bool after = ao_frame_ == presents_ && ao_ds_ == ds && ao_draws_ == dof_draws_;
+    bool occluded = p[7] > 0.5f && after && ao_[1].srv && ao_[1].w == rt->w && ao_[1].h == rt->h;
+    // b1 of CloudShadeHlsl: the depth as Occlusion gives it, the rest as sent
+    float zr = v.max_z - v.min_z;
+    float past = float(1.0 - (double(v.min_z) + double(p[5]) * double(zr)));
+    const float c[kAoConstants] = {p[0], p[1], p[2], p[3], p[4] * zr, past, p[20], p[21],
+                                   float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top),
+                                   p[6], occluded ? 1.0f : 0.0f, 0, 0,
+                                   p[8], p[9], p[10], p[22], p[12], p[13], p[14], p[23], p[16], p[17], p[18], p[11],
+                                   p[28], p[29], p[30], p[15], p[27], 0, p[32], p[33],
+                                   p[24], p[25], p[26], p[19]};
+    Flatten(*ds);
+    PassDraw pass{hlsl.c_str(), "vs", "main", Rtv(*rt), rt->w, rt->h,
+                  {ds->srv.Get(), occluded ? ao_[1].srv.Get() : nullptr}, c, kAoConstants};
+    pass.scissor = &rect;
+    pass.twice = true;
+    bool drawn = DrawPass(pass);
+    if (drawn) rt->drawn = true;
+    if (shade_said_ != (drawn ? 1 : 2)) {
+        shade_said_ = drawn ? 1 : 2;
+        if (drawn) {
+            LOGR("d3d11: the clouds' shadows are on, %ux%u (the most %.2f, the sky's colour %.2f %.2f %.2f)", rt->w, rt->h,
+                 p[11], p[24], p[25], p[26]);
+        } else {
+            LOGE("d3d11: the clouds' shadows could not be drawn: their shader was not made");
+        }
+    }
 }
 
 // A title that draws the world, clears depth alone, draws the gun and clears depth again (g_dof's): the clear that

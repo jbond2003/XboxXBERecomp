@@ -468,6 +468,7 @@ struct PassKey {
     bool over = false;  // premultiplied colour over the target, which keeps its alpha
     VkColorComponentFlags mask = kAllChannels;
     bool shade = false;  // the target's colour * a + rgb, its alpha kept
+    bool twice = false;  // the target's colour * rgb * 2, its alpha kept (a PassRecord's shade 2)
     uint32_t samples = 1;  // the target's
 };
 
@@ -483,6 +484,7 @@ struct PassDraw {
     const float* constants;
     size_t count;
     bool shade = false;
+    bool twice = false;  // colour * rgb * 2, alpha kept
     const RECT* scissor = nullptr;
 };
 
@@ -760,6 +762,7 @@ private:
         uint32_t stencil;
     };
     void Occlusion(const State& s, const float p[4 * kOcclusionRects]);
+    void CloudShade(const State& s, const float p[4 * kShadeRects]);
     Target* SunDepth(Target& rt, bool clear = false);
     bool MakeSunDepth(Target& t, const Target& rt);
     void SunBegin();
@@ -936,6 +939,12 @@ private:
     SkyView sky_v_;
     float sky_[10][4] = {};              // DrawConstants::sky
     uint64_t sky_drawn_ = UINT64_MAX;    // presents_ of the last frame whose dome got the clouds: its layers are left out
+    // the last scene that got its occlusion: the frame (presents_), its depth and the draws counted then (dof_draws_).
+    // While all three stand nothing was drawn since: ao_[1] holds that scene's shade
+    uint64_t ao_frame_ = UINT64_MAX;
+    const Target* ao_ds_ = nullptr;
+    uint32_t ao_draws_ = 0;
+    int shade_said_ = 0;  // the log has said the clouds' shade is drawn (1) or could not be (2)
     ID3DBlob* sky_ps_ = nullptr;
     uint64_t sky_ph_ = 0;
     bool sky_failed_ = false;  // its shader did not compile: the title's sky is drawn as it is
@@ -2066,7 +2075,8 @@ uint64_t PassHash(const PassKey& k) {
     uint64_t h = Hash(&k.hlsl, sizeof(k.hlsl));
     h = Hash(k.vs, std::strlen(k.vs), h);
     h = Hash(k.ps, std::strlen(k.ps), h);
-    const uint32_t tail[5] = {uint32_t(k.format), uint32_t(k.over), uint32_t(k.mask), uint32_t(k.shade), k.samples};
+    const uint32_t tail[5] = {uint32_t(k.format), uint32_t(k.over), uint32_t(k.mask), k.twice ? 2u : uint32_t(k.shade),
+                              k.samples};
     return Hash(tail, sizeof(tail), h);
 }
 
@@ -2082,7 +2092,7 @@ VkPipeline VulkanBackend::EnsurePassPipeline(const PassKey& k) {
     ID3DBlob* ps = Compile(k.hlsl, k.ps, "ps_6_0", ph);
     if (!vs || !ps) return VK_NULL_HANDLE;
     // the one the session's start made of the same shaders and settings
-    const PassRecord r{vh, ph, uint32_t(k.format), k.over, uint32_t(k.mask), k.shade, k.samples, 0};
+    const PassRecord r{vh, ph, uint32_t(k.format), k.over, uint32_t(k.mask), k.twice ? 2u : uint32_t(k.shade), k.samples, 0};
     uint64_t rh = Hash(&r, sizeof(r));
     auto warm = warm_pass_.find(rh);
     if (warm != warm_pass_.end()) {
@@ -2125,9 +2135,10 @@ VkPipeline VulkanBackend::MakePassPipeline(const PassRecord& r, VkShaderModule v
         blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     }
     if (r.shade) {
+        // 1: colour * a + rgb; 2: colour * rgb * 2
         blend.blendEnable = VK_TRUE;
-        blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-        blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        blend.srcColorBlendFactor = r.shade == 2 ? VK_BLEND_FACTOR_DST_COLOR : VK_BLEND_FACTOR_ONE;
+        blend.dstColorBlendFactor = r.shade == 2 ? VK_BLEND_FACTOR_SRC_COLOR : VK_BLEND_FACTOR_SRC_ALPHA;
         blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     }
@@ -2174,6 +2185,7 @@ void VulkanBackend::Blit(VkImageView src, const float uvrect[4], const BlitOptio
 bool VulkanBackend::DrawPass(const PassDraw& d) {
     PassKey key{d.hlsl, d.vs_entry, d.ps_entry, d.target->format};
     key.shade = d.shade;
+    key.twice = d.twice;
     VkPipeline p = EnsurePassPipeline(key);
     if (!p) return false;
     VkImageView views[kStages] = {};
@@ -3090,7 +3102,8 @@ void VulkanBackend::AskPassShaders() {
         {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
         {kSdrHdr10Hlsl, "vs", vs}, {kSdrHdr10Hlsl, "psmain", ps},
         {kHdrHlsl, "vs", vs}, {kHdrHlsl, "hdr_mix", ps}, {kHdrHlsl, "hdr10", ps},
-        {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {PointHlsl(), "main", "gs_6_0"},
+        {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {CloudShadeHlsl(), "vs", vs},
+        {CloudShadeHlsl(), "main", ps}, {PointHlsl(), "main", "gs_6_0"},
         {SpriteHlsl(), "main", "gs_6_0"},
     };
     std::lock_guard lock(warm_lock_);
@@ -4075,6 +4088,14 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
         }
         return;
     }
+    if (flags & kClearShade) {
+        if (count == kShadeRects && rects) {
+            float p[4 * kShadeRects];
+            std::memcpy(p, rects, sizeof(p));
+            CloudShade(s, p);
+        }
+        return;
+    }
     DepthOfFieldStep(s, flags);
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
@@ -4157,12 +4178,65 @@ void VulkanBackend::Occlusion(const State& s, const float p[4 * kOcclusionRects]
         lit.src[2] = &sun->img;
         if (DrawPass(lit)) {
             rt->drawn = true;
+            ao_frame_ = presents_, ao_ds_ = ds, ao_draws_ = dof_draws_;
             return;
         }
         sun_shade_failed_ = true;  // the plain pass from here on
         LOGE("vulkan: ambient occlusion cannot read the shadow picture's depth: it shades the same in sun and shade");
     }
-    if (DrawPass(down)) rt->drawn = true;
+    if (DrawPass(down)) {
+        rt->drawn = true;
+        ao_frame_ = presents_, ao_ds_ = ds, ao_draws_ = dof_draws_;
+    }
+}
+
+// The clouds' shadows over the scene just drawn, and the sky's colour in its shade (d3d::CloudShade): one pass that
+// multiplies the colour, from the scene's depth and, where the occlusion was laid just before, its picture. Only in a
+// frame whose sky got the clouds: the shadows are those clouds'.
+void VulkanBackend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
+    static const std::string hlsl = CloudShadeHlsl();
+    if (sky_drawn_ != presents_) return;
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = FindTarget(s.zs, true);
+    if (!rt || !ds || rt->gw != guest_w_ || rt->gh != guest_h_ || ds->w != rt->w || ds->h != rt->h) return;
+    const Viewport& v = s.viewport;
+    float sc = float(rt->w) / float(rt->gw);
+    RECT rect;
+    rect.left = std::clamp<LONG>(LONG(float(v.x) * sc), 0, LONG(rt->w));
+    rect.top = std::clamp<LONG>(LONG(float(v.y) * sc), 0, LONG(rt->h));
+    rect.right = std::clamp<LONG>(LONG(float(v.x + v.w) * sc), 0, LONG(rt->w));
+    rect.bottom = std::clamp<LONG>(LONG(float(v.y + v.h) * sc), 0, LONG(rt->h));
+    if (rect.right <= rect.left || rect.bottom <= rect.top || v.max_z <= v.min_z) return;
+    if (cap_.file) {
+        CapStep(s.rt);
+        fprintf(cap_.file, "%04u cloud shade rt %08X ds %08X\n", cap_.i++, s.rt.data, s.zs.data);
+    }
+    // the occlusion was laid on this scene just before: its picture is this scene's
+    bool after = ao_frame_ == presents_ && ao_ds_ == ds && ao_draws_ == dof_draws_;
+    bool occluded = p[7] > 0.5f && after && ao_[1].image && ao_[1].w == rt->w && ao_[1].h == rt->h;
+    // b1 of CloudShadeHlsl: the depth as Occlusion gives it, the rest as sent
+    float zr = v.max_z - v.min_z;
+    float past = float(1.0 - (double(v.min_z) + double(p[5]) * double(zr)));
+    const float c[kAoConstants] = {p[0], p[1], p[2], p[3], p[4] * zr, past, p[20], p[21],
+                                   float(rect.left), float(rect.top), float(rect.right - rect.left), float(rect.bottom - rect.top),
+                                   p[6], occluded ? 1.0f : 0.0f, 0, 0,
+                                   p[8], p[9], p[10], p[22], p[12], p[13], p[14], p[23], p[16], p[17], p[18], p[11],
+                                   p[28], p[29], p[30], p[15], p[27], 0, p[32], p[33],
+                                   p[24], p[25], p[26], p[19]};
+    PassDraw pass{hlsl.c_str(), "vs", "main", &rt->img, {&ds->img, occluded ? &ao_[1] : nullptr}, c, kAoConstants};
+    pass.scissor = &rect;
+    pass.twice = true;
+    bool drawn = DrawPass(pass);
+    if (drawn) rt->drawn = true;
+    if (shade_said_ != (drawn ? 1 : 2)) {
+        shade_said_ = drawn ? 1 : 2;
+        if (drawn) {
+            LOGR("vulkan: the clouds' shadows are on, %ux%u (the most %.2f, the sky's colour %.2f %.2f %.2f)", rt->w, rt->h,
+                 p[11], p[24], p[25], p[26]);
+        } else {
+            LOGE("vulkan: the clouds' shadows could not be drawn: their shader was not made");
+        }
+    }
 }
 
 // A title that draws the world, clears depth alone, draws the gun and clears depth again (g_dof's): the clear that
