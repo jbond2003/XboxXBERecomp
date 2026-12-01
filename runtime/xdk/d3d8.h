@@ -17,6 +17,9 @@ void HoldFrame();
 // fog: the fog already in the picture over view depth, min(saturate(fog[0] * z + fog[1]), fog[2]), and its colour
 // (red, green, blue, 0 to 1): what the fog covers is not darkened. Null for no fog
 void Occlusion(const float* m, bool gtao, float radius, float strength, const float* fog, const float* fog_colour);
+// The same for a scene of what is held near the eye, alone in its depth (a gun and the hands on it): shade that needs
+// no surface normal, so a model of a few flat sides is shaded smoothly, and that reaches wider over the view.
+void OcclusionNear(const float* m, float radius, float strength);
 // the title's thread, before this frame's shadow picture (the target of g_boost_size) is drawn: everything drawn into
 // it keeps its depth along the picture's camera, and where the world lays the picture on itself it compares that depth
 // instead of reading the picture's alpha, so the picture can hold the ground and what stands on it. From the stage's

@@ -408,6 +408,59 @@ float4 occlusion_apply_sun(float4 pos : SV_Position) : SV_Target {
     return float4(fogcolor.rgb * fogged * (1 - a), a);
 }
 )";
+// What the title holds near the eye, alone in its depth (d3d::OcclusionNear: a gun and the hands on it): kAoHlsl with
+// this first pass after it. A text of its own, as the sun's part is: the other passes stay as they were compiled, and
+// if this one does not compile the plain first pass is used. Such a model
+// is a few large flat sides: a normal worked out from the depth is one per side, and shading by it drew the hands'
+// sides as patches with lines between them and left the gun bare. So no normal here. Samples are taken in pairs, one
+// each side of the pixel along a line through it, and each gives the angle it rises toward the eye. On a flat
+// surface, however it is turned, the two angles cancel; where the surface is hollow between the two (a hand on a
+// stock, a sight on its base) they add up to how far the hollow is closed, and that is the shade. 6 lines, 4 pairs
+// on each, turned and shifted by the pixel's place in the 4 x 4 pattern (4 lines left faint spokes). opt.y is
+// doubled: held this near, the radius spans much of the view. Where nothing is drawn nothing is read, so the pass
+// costs by how much of the view the thing fills.
+const char* kAoNearHlsl = R"(
+static const float kNearFlat = 0.2;  // radians closed that still count as flat: the bends between a model's sides
+float2 occlusion_near(float4 pos : SV_Position) : SV_Target {
+    float3 c = View(pos.xy);
+    if (c.z > 0.98 * zp.x / zp.y) return float2(1, c.z);  // the cleared depth: nothing drawn here
+    float2 rad = opt.x * 0.5 * vp.zw / (proj.xy * c.z);
+    float k = min(1, opt.y * 2 / max(rad.x, rad.y));
+    float R = opt.x * k;
+    float3 v = normalize(-c);
+    int2 cell = int2(pos.xy) & 3;
+    float slice_noise = kDither[cell.y * 4 + cell.x] / 16;
+    float step_noise = kDither[cell.x * 4 + cell.y] / 16;
+    // how far each way the view reaches from the pixel: a pair is drawn in so both its samples are in the view
+    float2 room = min(pos.xy - vp.xy, vp.xy + vp.zw - pos.xy);
+    float shade = 0;
+    for (int s = 0; s < 6; s++) {
+        float phi = (s + slice_noise) * (kHalfPi / 3);
+        float2 omega = float2(cos(phi), -sin(phi)) * rad * k;
+        float2 fit = room / max(abs(omega), 1e-3);
+        omega *= min(1, min(fit.x, fit.y));
+        float lo = 2.5 / max(length(omega), 2.5);
+        float closed = 0;
+        for (int j = 0; j < 4; j++) {
+            float f = (j + step_noise) / 4;
+            float2 off = omega * lerp(lo, 1, f * f);
+            float3 d0 = View(pos.xy + off) - c;
+            float3 d1 = View(pos.xy - off) - c;
+            float2 len = max(float2(length(d0), length(d1)), 1e-4);
+            float2 up = float2(dot(d0, v), dot(d1, v)) / len;
+            // the nearer of the two is what stands over the pixel: it counts less the farther off it is
+            float w = saturate(2 - 2 * (up.x > up.y ? len.x : len.y) / R);
+            closed = max(closed, (asin(clamp(up.x, -1, 1)) + asin(clamp(up.y, -1, 1)) - kNearFlat) * w);
+        }
+        shade += saturate(closed / (kHalfPi * 2 - kNearFlat));
+    }
+    return float2(1 - shade / 6, c.z);
+}
+)";
+const std::string& AoNearHlsl() {
+    static const std::string text = std::string(kAoHlsl) + kAoNearHlsl;
+    return text;
+}
 // kAoHlsl, or with the sun's part
 const std::string& AoHlsl(bool sun) {
     static const std::string plain = kAoHlsl;
@@ -1222,6 +1275,7 @@ private:
         uint32_t samples = 1;  // of the target written
         bool blend = false;    // onto that target: colour * a + rgb
         bool shade = false;    // CloudShadeHlsl's one pass: colour * rgb * 2
+        bool held = false;     // AoNearHlsl's first pass
         D3D12_CPU_DESCRIPTOR_HANDLE rtv;
         ID3D12Resource* depth = nullptr;  // the scene's depth, read by the first pass
         ID3D12Resource* src = nullptr;    // the pass before
@@ -1448,6 +1502,7 @@ private:
     bool sun_works_ = false;  // one was, in some frame
     bool sun_failed_ = false;  // no depth target, or its shaders did not compile: the picture's alpha as before
     bool sun_shade_failed_ = false;  // the ambient occlusion's pass that reads it did not compile: the plain one
+    bool ao_near_failed_ = false;    // the pass for what is held near the eye did not compile: the plain one
     float sun_view_[4 * kSunViewRects] = {};  // d3d::SunOcclusion's
     bool sun_view_on_ = false;
     Target* SunDepth(Target& rt, bool clear = false);
@@ -3020,6 +3075,7 @@ void D3D12Backend::AskPassShaders() {
         {depth, "vs", vs}, {depth, "psmain", ps}, {depth_ms, "vs", vs}, {depth_ms, "psmain", ps},
         {kClearHlsl, "vs", vs}, {kClearHlsl, "psmain", ps},
         {kAoHlsl, "vs", vs}, {AoHlsl(false), "occlusion", ps}, {AoHlsl(false), "gtao", ps},
+        {AoNearHlsl(), "occlusion_near", ps},
         {AoHlsl(false), "occlusion_blur", ps}, {AoHlsl(false), "occlusion_apply", ps},
         {AoHlsl(true), "occlusion_apply_sun", ps},
         {kGunBlurHlsl, "vs", vs}, {kGunBlurHlsl, "gun_blur", ps}, {kDofHlsl, "vs", vs}, {kDofHlsl, "dof", ps},
@@ -4843,7 +4899,7 @@ void D3D12Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
         fprintf(cap_, "%04u occlusion rt %08X ds %08X\n", cap_i_++, s.rt.data, s.zs.data);
     }
     LOG_FIRST(1, "d3d12: ambient occlusion %s %ux%u, radius %.1f, projection %.4f %.4f, view z %.6f / (depth - %.8f)",
-              p[6] ? "GTAO" : "SSAO", rt->w, rt->h, p[7], 1 / p[0], 1 / p[1], p[4], p[5]);
+              p[6] == 2 ? "near" : p[6] ? "GTAO" : "SSAO", rt->w, rt->h, p[7], 1 / p[0], 1 / p[1], p[4], p[5]);
     // b1 of kAoHlsl: proj, zp with the viewport's depth range and the stored depth reversed, vp, opt (its step written per pass), fog, fog colour
     float zr = v.max_z - v.min_z;
     float w = float(rect.right - rect.left);
@@ -4867,6 +4923,21 @@ void D3D12Backend::Occlusion(const State& s, const float p[4 * kOcclusionRects])
         Transition(sun->res.Get(), sun->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
     AoPass raw{.entry = p[6] ? "gtao" : "occlusion", .rtv = OcclusionView(0), .depth = depth};
+    if (p[6] == 2) {
+        // what is held near the eye (d3d::OcclusionNear) has a first pass of its own
+        raw.entry = "occlusion";
+        if (!ao_near_failed_) {
+            AoPass held = raw;
+            held.entry = "occlusion_near";
+            held.held = true;
+            if (EnsureOcclusionPipeline(held)) {
+                raw = held;
+            } else {
+                ao_near_failed_ = true;  // the plain pass from here on
+                LOGE("d3d12: ambient occlusion's pass for the gun and hands was not made: they are shaded as the world is");
+            }
+        }
+    }
     AoPass across{.entry = "occlusion_blur", .rtv = OcclusionView(1), .src = ao_[0].Get(), .step_x = 1};
     AoPass down{.entry = "occlusion_apply", .out = rt->fmt, .samples = Ms(*rt), .blend = true,
                 .rtv = Cpu(rtv_heap_.Get(), rt->view, rtv_inc_), .src = ao_[1].Get(), .step_y = 1};
@@ -4980,8 +5051,9 @@ ID3D12PipelineState* D3D12Backend::EnsureOcclusionPipeline(const AoPass& a) {
     if (pso) return pso.Get();
     uint64_t vh, ph;
     ID3DBlob* vs = Compile(kAoHlsl, "vs", "vs_5_0", vh);
-    ID3DBlob* ps = a.shade ? Compile(CloudShadeHlsl(), a.entry, "ps_5_0", ph)
-                           : Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", ph);
+    ID3DBlob* ps = a.shade  ? Compile(CloudShadeHlsl(), a.entry, "ps_5_0", ph)
+                   : a.held ? Compile(AoNearHlsl(), a.entry, "ps_5_0", ph)
+                            : Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", ph);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, a.out, a.samples);
     if (a.blend) {
