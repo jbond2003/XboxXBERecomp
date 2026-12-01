@@ -13,7 +13,9 @@ namespace gpu {
 // The gun out of focus while aiming: run when the gun's own scene is complete, over a depth buffer that holds the gun
 // alone (reversed: 0 where it is not, 1 / depth its distance in near planes). A tap's own blur decides whether it
 // reaches a pixel, so the gun spreads over the sharp world behind it and the world never smears into the gun.
-// p0: 1 / width, 1 / height, amount 0 to 1, the widest radius in pixels; p1: the distances of full blur and of none
+// p0: 1 / width, 1 / height, amount 0 to 1, the widest radius in pixels; p1: the distances of full blur and of none,
+// width / height, and how far from the middle of the frame (in half heights) the blur starts when the aim point is to
+// stay sharp (0: no such middle); it is whole 0.28 further out
 inline constexpr const char* kGunBlurHlsl = R"(
 cbuffer P : register(b1) { float4 p0; float4 p1; };
 Texture2D frame : register(t0);
@@ -30,7 +32,9 @@ V vs(uint id : SV_VertexID) {
 float blur(float2 uv) {
     float d = depth.SampleLevel(PointSampler, uv, 0);
     if (d <= 0) return 0;
-    return p0.z * saturate((p1.y - 1 / d) / (p1.y - p1.x));
+    float b = p0.z * saturate((p1.y - 1 / d) / (p1.y - p1.x));
+    if (p1.w > 0) b *= smoothstep(p1.w, p1.w + 0.28, length((uv - 0.5) * float2(2 * p1.z, 2)));
+    return b;
 }
 float4 gun_blur(V i) : SV_Target {
     float4 own = frame.SampleLevel(LinearSampler, i.uv, 0);

@@ -4292,7 +4292,10 @@ void VulkanBackend::GunBlur(const State& s, float amount) {
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = EnsureTarget(s.zs, true);
     if (!rt || !ds || rt->w != ds->w || rt->h != ds->h || !Feedback(*rt)) return;
-    const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, start, end};
+    float clear = g_gun_clear.load(std::memory_order_relaxed);
+    clear = clear > 0 && std::isfinite(clear) ? std::min(clear, 2.0f) : 0.0f;
+    const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, start, end,
+                        float(rt->w) / float(rt->h), clear};
     if (DrawPass({kGunBlurHlsl, "vs", "gun_blur", &rt->img, {&rt->fb, &ds->img}, p, 8})) rt->drawn = true;
 }
 

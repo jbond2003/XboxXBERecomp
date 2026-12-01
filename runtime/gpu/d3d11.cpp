@@ -3124,7 +3124,10 @@ void D3D11Backend::GunBlur(const State& s, float amount) {
     ID3D11ShaderResourceView* colour = Feedback(*rt);
     if (!colour) return;
     Flatten(*ds);
-    const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, start, end};
+    float clear = g_gun_clear.load(std::memory_order_relaxed);
+    clear = clear > 0 && std::isfinite(clear) ? std::min(clear, 2.0f) : 0.0f;
+    const float p[8] = {1.0f / float(rt->w), 1.0f / float(rt->h), amount, float(rt->h) * kRadius, start, end,
+                        float(rt->w) / float(rt->h), clear};
     if (DrawPass({kGunBlurHlsl, "vs", "gun_blur", Rtv(*rt), rt->w, rt->h, {colour, ds->srv.Get()}, p, 8})) {
         rt->drawn = true;
     }
