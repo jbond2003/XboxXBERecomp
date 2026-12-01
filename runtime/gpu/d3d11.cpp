@@ -2377,6 +2377,15 @@ void D3D11Backend::DrawGeometry(const Assembled& a) {
     ID3D11Buffer* raw[16];
     UINT strides[16];
     UINT offsets[16];
+    // One draw's vertices and indices are in the ring together: a wrap discards what the ring held, so it comes
+    // before the draw's first bytes and not between its vertices and its indices (which drew one frame's mesh from
+    // whatever the new memory held).
+    uint64_t need = 0;
+    for (uint32_t i = 0; i < a.buffer_count; i++)
+        if (a.buffers[i].bytes <= kRingBytes) need += uint64_t(a.buffers[i].bytes) + 16;
+    uint64_t ibytes64 = uint64_t(a.index_count) * (a.index16 ? 2 : 4);
+    if (ibytes64 <= kRingBytes) need += ibytes64 + 4;
+    if (need <= kRingBytes && ring_pos_ + need > kRingBytes) ring_pos_ = kRingBytes;
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         offsets[i] = Stream(b.src, b.bytes, 16, bufs[i]);
