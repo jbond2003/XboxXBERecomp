@@ -80,7 +80,12 @@ std::string SkyHlsl();
 // depth (t0), and the sky's colour in that shade and in the occlusion's (t1). The pixel shader is main, vs draws the
 // whole target; its own constants at b1, as its comment lists them; to be blended (destination colour, source
 // colour): twice the product.
-std::string CloudShadeHlsl();
+std::string CloudShadeHlsl(bool baked = false);
+// The clouds' pattern for CloudShadeHlsl(true), made once: kCloudBakeSize texels across, two bytes each (where the
+// cloud is, and its patches), repeating every kCloudBakeSpan of the pattern's own units. Bound as t3.
+constexpr uint32_t kCloudBakeSize = 1024;
+constexpr float kCloudBakeSpan = 64.0f;
+std::vector<uint8_t> BakeCloudShade();
 // the geometry shader that draws a point as its console pixel
 std::string PointHlsl();
 

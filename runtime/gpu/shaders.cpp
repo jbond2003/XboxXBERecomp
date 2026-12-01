@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -1679,6 +1680,11 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 }
 )";
 const char* kShade = R"(
+#if BAKED
+// the pattern below, worked out once and kept in a picture that repeats (BakeCloudShade): x where the cloud is, y its
+// patches
+Texture2D<float2> baked : register(t3);
+#endif
 float4 main(float4 pos : SV_Position) : SV_Target {
     int2 p = clamp(int2(pos.xy), int2(vp.xy), int2(vp.xy + vp.zw) - 1);
     float raw = depth.Load(int3(p, 0));
@@ -1700,12 +1706,25 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         // Broken cloud: small ragged patches of shade, soft, darker at their middles, gathered where a wide sheet
         // has cloud and none where it is clear. (One sheet cut at an edge gave giant even blobs: a player's word.)
         float2 q = g * 0.9 + float2(3, 1) + cloud.zw;
+#if BAKED
+        // (read between its four nearest texels, and round its edge: no sampler)
+        float2 t = q * (1024.0 / 64.0) - 0.5;
+        float2 ti = floor(t);
+        float2 tf = t - ti;
+        int2 t0 = int2(ti) & 1023, t1 = (t0 + 1) & 1023;
+        float2 b00 = baked.Load(int3(t0.x, t0.y, 0)), b10 = baked.Load(int3(t1.x, t0.y, 0));
+        float2 b01 = baked.Load(int3(t0.x, t1.y, 0)), b11 = baked.Load(int3(t1.x, t1.y, 0));
+        float2 b = lerp(lerp(b00, b10, tf.x), lerp(b01, b11, tf.x), tf.y);
+        float wide = b.x;
+        float n = b.y * 1.2 - 0.1;
+#else
         float2 curl = float2(SkyCloud(q * 0.7 + float2(3.1, -1.7), 3), SkyCloud(q * 0.7 + float2(-8.2, 5.3), 3)) - 0.5;
         // where the cloud is, three patches wide and more
         float wide = SkyCloud(q * 0.35 + curl * 0.7 + float2(7.7, 2.3), 2);
         // the patches, their edges torn by a finer sheet that drifts a little on its own
         float2 w = q + curl * 0.9;
         float n = SkyCloud(w, 5) + (SkyCloud(w * 4.1 + float2(5.2, -9.1) + cloud.zw * 0.3, 3) - 0.5) * 0.18;
+#endif
         shade = smoothstep(cloud.x - 0.14, cloud.x + 0.16, wide) * smoothstep(cloud.x - 0.04, cloud.x - 0.04 + cloud.y, n);
     }
     // in the open a little more light than the title's, under cloud less
@@ -1720,8 +1739,78 @@ float4 main(float4 pos : SV_Position) : SV_Target {
 }
 )";
 
-std::string CloudShadeHlsl() {
-    return std::string(kShadeHead) + kSkyNoise + kShade;
+std::string CloudShadeHlsl(bool baked) {
+    return std::string(baked ? "#define BAKED 1\n" : "#define BAKED 0\n") + kShadeHead + kSkyNoise + kShade;
+}
+
+// kSkyNoise and kShade's pattern in C++, for the picture CloudShadeHlsl(true) reads. The pattern is the shader's own
+// but for the finest sheet's drift of its own (it stands still on the patches), and it repeats: near the picture's
+// right and top edges it goes over into itself a span further on, the mix brought back to the pattern's own contrast.
+namespace {
+float BakeFrac(float x) { return x - std::floor(x); }
+float BakeHash(float px, float py) {
+    float qx = BakeFrac(px * 0.1031f), qy = BakeFrac(py * 0.1031f), qz = BakeFrac(px * 0.1031f);
+    float d = qx * (qy + 33.33f) + qy * (qz + 33.33f) + qz * (qx + 33.33f);
+    qx += d, qy += d, qz += d;
+    return BakeFrac((qx + qy) * qz);
+}
+float BakeNoise(float px, float py) {
+    float ix = std::floor(px), iy = std::floor(py);
+    float fx = px - ix, fy = py - iy;
+    float ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10), uy = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+    float h00 = BakeHash(ix, iy), h10 = BakeHash(ix + 1, iy), h01 = BakeHash(ix, iy + 1), h11 = BakeHash(ix + 1, iy + 1);
+    return h00 + (h10 - h00) * ux + (h01 - h00) * uy + (h00 - h10 - h01 + h11) * ux * uy;
+}
+float BakeCloud(float px, float py, int sizes) {
+    float sum = 0, part = 0.5f, all = 0;
+    for (int o = 0; o < sizes; o++) {
+        sum += part * BakeNoise(px, py);
+        all += part;
+        float nx = (px * 0.8f - py * 0.6f) * 2.03f + 11.3f, ny = (px * 0.6f + py * 0.8f) * 2.03f + 4.7f;
+        px = nx, py = ny;
+        part *= 0.5f;
+    }
+    return sum / all;
+}
+// kShade's wide and n at a place of the pattern
+void BakePattern(float qx, float qy, float& wide, float& n) {
+    float cx = BakeCloud(qx * 0.7f + 3.1f, qy * 0.7f - 1.7f, 3) - 0.5f;
+    float cy = BakeCloud(qx * 0.7f - 8.2f, qy * 0.7f + 5.3f, 3) - 0.5f;
+    wide = BakeCloud(qx * 0.35f + cx * 0.7f + 7.7f, qy * 0.35f + cy * 0.7f + 2.3f, 2);
+    float wx = qx + cx * 0.9f, wy = qy + cy * 0.9f;
+    n = BakeCloud(wx, wy, 5) + (BakeCloud(wx * 4.1f + 5.2f, wy * 4.1f - 9.1f, 3) - 0.5f) * 0.18f;
+}
+}  // namespace
+
+std::vector<uint8_t> BakeCloudShade() {
+    constexpr uint32_t kN = kCloudBakeSize;
+    constexpr float kT = kCloudBakeSpan;
+    constexpr float kBand = 8.0f;  // of the span, where the pattern goes over into itself
+    std::vector<uint8_t> out(size_t(kN) * kN * 2);
+    for (uint32_t y = 0; y < kN; y++) {
+        float qy = (float(y) + 0.5f) * kT / float(kN);
+        float ty = std::clamp((qy - (kT - kBand)) / kBand, 0.0f, 1.0f);
+        ty = ty * ty * (3 - 2 * ty);
+        for (uint32_t x = 0; x < kN; x++) {
+            float qx = (float(x) + 0.5f) * kT / float(kN);
+            float tx = std::clamp((qx - (kT - kBand)) / kBand, 0.0f, 1.0f);
+            tx = tx * tx * (3 - 2 * tx);
+            float wide = 0, n = 0, squares = 0;
+            for (int k = 0; k < 4; k++) {
+                float weight = ((k & 1) ? tx : 1 - tx) * ((k & 2) ? ty : 1 - ty);
+                if (weight <= 0) continue;
+                float w1, n1;
+                BakePattern(qx - ((k & 1) ? kT : 0.0f), qy - ((k & 2) ? kT : 0.0f), w1, n1);
+                wide += weight * (w1 - 0.5f), n += weight * (n1 - 0.5f), squares += weight * weight;
+            }
+            float gain = 1.0f / std::sqrt(squares);
+            wide = 0.5f + wide * gain, n = 0.5f + n * gain;
+            uint8_t* to = &out[(size_t(y) * kN + x) * 2];
+            to[0] = uint8_t(std::clamp(wide, 0.0f, 1.0f) * 255.0f + 0.5f);
+            to[1] = uint8_t(std::clamp((n + 0.1f) / 1.2f, 0.0f, 1.0f) * 255.0f + 0.5f);
+        }
+    }
+    return out;
 }
 
 std::string PointHlsl() {

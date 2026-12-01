@@ -25,6 +25,7 @@
 #include <cwchar>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -440,6 +441,7 @@ private:
         ID3D12Resource* depth = nullptr;  // the scene's depth, read by the first pass
         ID3D12Resource* src = nullptr;    // the pass before
         ID3D12Resource* sun = nullptr;    // the shadow picture's depth (d3d::SunOcclusion), read by the last
+        ID3D12Resource* lut = nullptr;    // CloudShadeHlsl(true)'s picture of the pattern
         float step_x = 0;
         float step_y = 0;
     };
@@ -732,6 +734,11 @@ private:
     // SMAA: edges, blend weights and the blended frame, at the frame's size; its area and search lookups
     ComPtr<ID3D12Resource> smaa_[kSmaaTargets];
     ComPtr<ID3D12Resource> smaa_lut_[2];
+    // the clouds' shadow pattern, made once on a thread of its own (BakeCloudShade) and read by the pass from then on
+    ComPtr<ID3D12Resource> shade_lut_;
+    std::future<std::vector<uint8_t>> shade_bake_;
+    int shade_lut_state_ = 0;  // 1 being made, 2 there, 3 could not be made: the pass works the pattern out
+    ID3D12Resource* ShadePattern();
     D3D12_RESOURCE_STATES smaa_state_[kSmaaTargets] = {};
     uint32_t smaa_w_ = 0;
     uint32_t smaa_h_ = 0;
@@ -2207,7 +2214,7 @@ void D3D12Backend::AskPassShaders() {
         {SmaaHlsl(), "vs_edges", vs}, {SmaaHlsl(), "smaa_edges", ps}, {SmaaHlsl(), "vs_weights", vs},
         {SmaaHlsl(), "smaa_weights", ps}, {SmaaHlsl(), "vs_blend", vs}, {SmaaHlsl(), "smaa_blend", ps},
         {kHdrHlsl, "vs", vs}, {kHdrHlsl, "hdr_mix", ps}, {kHdrHlsl, "hdr10", ps},
-        {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {CloudShadeHlsl(), "main", ps},
+        {MirrorHlsl(), "main", ps}, {SkyHlsl(), "main", ps}, {CloudShadeHlsl(), "main", ps}, {CloudShadeHlsl(true), "main", ps},
         {PointHlsl(), "main", "gs_5_0"},
         {SpriteHlsl(), "main", "gs_5_0"},
     };
@@ -3595,7 +3602,7 @@ void D3D12Backend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
     Transition(ds->fb.Get(), ds->fb_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     AoPass pass{.entry = "main", .out = rt->fmt, .samples = Ms(*rt), .blend = true, .shade = true,
                 .rtv = Cpu(rtv_heap_.Get(), rt->view, rtv_inc_), .depth = depth,
-                .src = occluded ? ao_[1].Get() : nullptr};
+                .src = occluded ? ao_[1].Get() : nullptr, .lut = ShadePattern()};
     bound_rt_ = bound_ds_ = nullptr;
     Transition(rt->res.Get(), rt->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     bool drawn = OcclusionPass(pass, c, rect, rt->w, rt->h);
@@ -3609,6 +3616,28 @@ void D3D12Backend::CloudShade(const State& s, const float p[4 * kShadeRects]) {
             LOGE("d3d12: the clouds' shadows could not be drawn: their shader was not made");
         }
     }
+}
+
+// The pattern's picture once it is made; until then, and if it cannot be made, none: the pass works the pattern out
+// for every pixel as before.
+ID3D12Resource* D3D12Backend::ShadePattern() {
+    if (shade_lut_state_ == 0) {
+        shade_bake_ = std::async(std::launch::async, BakeCloudShade);
+        shade_lut_state_ = 1;
+    }
+    if (shade_lut_state_ == 1 && shade_bake_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        std::vector<uint8_t> data = shade_bake_.get();
+        SmaaLookup l{DXGI_FORMAT_R8G8_UNORM, kCloudBakeSize, kCloudBakeSize, 2, data.data()};
+        if (data.size() == size_t(l.w) * l.h * l.bpp && CreateLookupTexture(shade_lut_, l)) {
+            shade_lut_state_ = 2;
+            LOGR("d3d12: the clouds' shadow pattern is read from a picture made once, %ux%u", l.w, l.h);
+        } else {
+            shade_lut_.Reset();
+            shade_lut_state_ = 3;
+            LOGE("d3d12: no picture for the clouds' shadow pattern: it is worked out for every pixel");
+        }
+    }
+    return shade_lut_state_ == 2 ? shade_lut_.Get() : nullptr;
 }
 
 bool D3D12Backend::EnsureOcclusionTargets(uint32_t w, uint32_t h) {
@@ -3634,13 +3663,14 @@ bool D3D12Backend::EnsureOcclusionTargets(uint32_t w, uint32_t h) {
 }
 
 ID3D12PipelineState* D3D12Backend::EnsureOcclusionPipeline(const AoPass& a) {
-    uint64_t bits = uint64_t(a.out) | uint64_t(a.blend) << 32 | uint64_t(a.samples) << 40 | uint64_t(a.shade) << 48;
+    uint64_t bits = uint64_t(a.out) | uint64_t(a.blend) << 32 | uint64_t(a.samples) << 40 | uint64_t(a.shade) << 48 |
+                    uint64_t(a.lut != nullptr) << 49;
     uint64_t key = Hash(a.entry, std::strlen(a.entry), Hash(kAoHlsl, std::strlen(kAoHlsl), bits));
     auto& pso = blit_psos_[key];
     if (pso) return pso.Get();
     uint64_t vh, ph;
     ID3DBlob* vs = Compile(kAoHlsl, "vs", "vs_5_0", vh);
-    ID3DBlob* ps = a.shade  ? Compile(CloudShadeHlsl(), a.entry, "ps_5_0", ph)
+    ID3DBlob* ps = a.shade  ? Compile(CloudShadeHlsl(a.lut != nullptr), a.entry, "ps_5_0", ph)
                    : a.held ? Compile(AoNearHlsl(), a.entry, "ps_5_0", ph)
                             : Compile(AoHlsl(a.sun != nullptr), a.entry, "ps_5_0", ph);
     if (!vs || !ps) return nullptr;
@@ -3671,8 +3701,8 @@ bool D3D12Backend::OcclusionPass(const AoPass& a, float c[kAoConstants], const D
     ID3D12PipelineState* pso = EnsureOcclusionPipeline(a);
     if (!pso) return false;
     uint32_t slot = AllocSrvSlots(4);
-    ID3D12Resource* res[4] = {a.depth, a.src, a.sun, nullptr};
-    const DXGI_FORMAT fmt[4] = {kDepthRead, kAoFormat, kSunDepthRead, kBgra};
+    ID3D12Resource* res[4] = {a.depth, a.src, a.sun, a.lut};
+    const DXGI_FORMAT fmt[4] = {kDepthRead, kAoFormat, kSunDepthRead, DXGI_FORMAT_R8G8_UNORM};
     for (int i = 0; i < 4; i++) {
         D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
         sv.Format = res[i] ? fmt[i] : kBgra;
