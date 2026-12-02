@@ -569,6 +569,15 @@ bool AnyStageWraps(const State& s) {
     return false;
 }
 
+// Whether UnitTexcoords may clamp the draw's wrapping stages: not for a vertex program drawn into the depth (the
+// world's), which makes coordinates of its own. A sea's come from the world's x and y, thousands of repeats across it,
+// while its vertices carry 0..1 for something else: clamped, the sea read one edge texel all over. What it is for, the
+// screen's flat pictures (a HUD drawn larger than the console's 480 lines), is drawn with the depth test off.
+bool ReadsUnitTexcoords(const State& s, const Assembled& a) {
+    bool program = !a.pretransformed && (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
+    return AnyStageWraps(s) && !(program && s.rs[kRsZEnable]);
+}
+
 D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a) {
     if (a.topology == Topology::Points) return D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
     if (a.topology == Topology::Lines) {

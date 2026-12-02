@@ -2348,7 +2348,7 @@ void D3D11Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a
     ctx_->PSSetShaderResources(0, 4, stages.srv);
     if (stages.two) ctx_->PSSetShaderResources(4, 1, &stages.kept);
     bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
-    bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
+    bool clamp = ReadsUnitTexcoords(s, a) && UnitTexcoords(a);
     uint32_t aniso = app::Get().aniso;
     D3D11_SAMPLER_DESC sd[4];
     for (int i = 0; i < 4; i++) sd[i] = StageSampler(s, i, stages, clamp, fixed, aniso);
