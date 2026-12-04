@@ -173,6 +173,7 @@ std::wstring HandoverEvent(unsigned long process) {
     return L"Local\\" + std::wstring(app::kGame.name) + L"Handover-" + std::to_wstring(process);
 }
 
+#ifdef _WIN32
 namespace {
 
 constexpr wchar_t kWindowArgument[] = L" --window ";
@@ -196,6 +197,7 @@ std::wstring WindowArgument() {
 }
 
 }  // namespace
+#endif  // _WIN32: only Relaunch's Windows path uses them
 
 void Relaunch(const char* exe) {
     logx::Flush();
