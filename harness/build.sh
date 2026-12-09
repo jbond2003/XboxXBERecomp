@@ -6,7 +6,8 @@
 #   -G folder for the generated objects (default <out>/gen), shared between builds of the same generated code
 # env: CXX (clang++), JOBS (nproc)
 # Leaves out the window, SDL input, XAudio2 and the renderers of the runtime and the sources of the repo's other images
-# (src/<name> for each other folder beside the generated one); the harness supplies their stand ins.
+# (src/<name> for each other folder beside the generated one); the harness supplies their stand ins. Sources in
+# subfolders of src/<folder> are built too.
 set -e
 EXCL=(); EXTRA=()
 while getopts r:g:o:n:x:e:G: opt; do
@@ -32,7 +33,7 @@ ls "$GEN"/x86_recomp.*.cpp "$GEN"/x86_func_mapping.cpp | xargs -P "$JOBS" -I{} s
 
 others=$(ls "$GEN/.." | grep -vx "$(basename "$GEN")" | paste -sd'|' -)
 SRC=$(ls "$RT"/*/*.cpp | grep -Ev "/runtime/app/|/core/input.cpp|/audio/xaudio2.cpp|/gpu/(d3d11|d3d12|vulkan|vulkan_api|spirv|backend_common).cpp")
-SRC="$SRC $(ls "$REPO"/src/*/*.cpp | grep -Ev "/src/(${others:-^$})/" || true)"
+SRC="$SRC $(find "$REPO"/src -mindepth 2 -name '*.cpp' | sort | grep -Ev "/src/(${others:-^$})/" || true)"
 SRC="$SRC $(ls "$H"/*.cpp) ${EXTRA[*]}"
 for x in "${EXCL[@]}"; do SRC=$(echo $SRC | tr ' ' '\n' | grep -Ev -- "$x"); done
 
