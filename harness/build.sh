@@ -22,7 +22,9 @@ REPO=$(realpath "$REPO"); GEN=$(realpath "$GEN"); mkdir -p "$OUT"; OUT=$(realpat
 EXE=${EXE:-$(basename "$GEN")}; GEN_OBJ=${GEN_OBJ:-$OUT/gen}; mkdir -p "$GEN_OBJ" "$OUT/host"
 H=$(dirname "$(realpath "$0")"); RT=$REPO/sdk/runtime
 CXX=${CXX:-clang++}; JOBS=${JOBS:-$(nproc)}
-BASE="-std=c++20 -march=x86-64-v2 -fno-strict-aliasing"
+# -fixup-byte-word-insts=false: clang 18 turns a byte load merged into a register ("mov al, [eax]" as recompiled:
+# (eax & 0xFFFFFF00) | byte) into a zero-extending load on some paths, losing the upper 24 bits
+BASE="-std=c++20 -march=x86-64-v2 -fno-strict-aliasing -mllvm -fixup-byte-word-insts=false"
 HOST="$BASE -O1 -g -I$REPO/src -I$RT -I$GEN -I$H -I$H/compat -DXBE_RAW_VERTICES=0 -DXBE_RENDER_THREAD=0"
 
 # generated code, an object rebuilt only when its partition is newer
