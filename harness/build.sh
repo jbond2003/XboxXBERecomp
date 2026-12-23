@@ -52,5 +52,8 @@ for f in $SRC; do
     [ "$(jobs -r | wc -l)" -ge "$JOBS" ] && wait -n
 done
 wait
-$CXX -o "$OUT/$EXE" "${objs[@]}" "$GEN_OBJ"/*.o -lpthread
+# an extra source may ask for linker flags in a comment line: // link: <flags>
+LINK=""
+[ ${#EXTRA[@]} -gt 0 ] && LINK=$(sed -n 's|^// link: ||p' "${EXTRA[@]}" | sort -u | tr '\n' ' ')
+$CXX $LINK -o "$OUT/$EXE" "${objs[@]}" "$GEN_OBJ"/*.o -lpthread
 echo "built $OUT/$EXE"
