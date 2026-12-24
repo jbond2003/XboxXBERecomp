@@ -59,14 +59,20 @@ struct Latched {
     bool operator==(const Latched&) const = default;
 };
 
+// a folder's change handle
+struct Watch {
+    fs::path dir;
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    uint32_t tries = 0;
+};
+
 struct Pack {
     Latched set;
     uint32_t generation = 1;
     fs::path pack_dir;
     fs::path dump_dir;
     std::unordered_map<uint64_t, fs::path> files;  // by the key in their names; written by Update alone
-    HANDLE watch = INVALID_HANDLE_VALUE;           // changes under pack_dir
-    uint32_t watch_tries = 0;
+    Watch watches[2];                              // changes under pack_dir and the title's mods folder
     std::optional<Clock::time_point> changed;      // the last change seen, not listed yet
     std::once_flag worker;
     std::mutex lock;                               // everything below
@@ -173,8 +179,9 @@ std::string Utf8(const fs::path& p) {
     return std::string(s.begin(), s.end());
 }
 
+// the images of a folder, but for the textures that have one already
 void ListPack(const fs::path& dir) {
-    g.files.clear();
+    const size_t had = g.files.size();
     std::error_code ec;
     fs::recursive_directory_iterator it(dir, ec);
     for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
@@ -183,7 +190,7 @@ void ListPack(const fs::path& dir) {
         uint64_t key = image ? KeyInName(p.stem().wstring()) : 0;
         if (key) g.files.emplace(key, p);
     }
-    LOGR("texture pack: %zu images in %s", g.files.size(), Utf8(dir).c_str());
+    LOGR("texture pack: %zu images in %s", g.files.size() - had, Utf8(dir).c_str());
 }
 
 // DDS files
@@ -496,6 +503,8 @@ bool LatchSettings() {
     g.set = now;
     fs::path root = app::ExeDir() / "textures";
     g.pack_dir = root / "replacement";
+    g.watches[0].dir = g.pack_dir;
+    if (g_mod_root) g.watches[1].dir = g_mod_root();
     if (now.dumping) {
         g.dump_dir = root / "dumps";
         std::error_code ec;
@@ -509,29 +518,36 @@ bool LatchSettings() {
     return true;
 }
 
-// the pack folder's change handle, tried again now and then while the folder is missing; once made the pack is
-// listed at once
-void EnsureWatch() {
-    if (g.watch != INVALID_HANDLE_VALUE || g.watch_tries++ % kWatchRetry) return;
-    g.watch = FindFirstChangeNotificationW(g.pack_dir.c_str(), TRUE, kPackChanges);
-    if (g.watch != INVALID_HANDLE_VALUE) g.changed = Clock::time_point{};
+// the folders' change handles, tried again now and then while a folder is missing; once one is made the pack is listed
+// at once
+void EnsureWatch(Watch& w) {
+    if (w.dir.empty() || w.handle != INVALID_HANDLE_VALUE || w.tries++ % kWatchRetry) return;
+    w.handle = FindFirstChangeNotificationW(w.dir.c_str(), TRUE, kPackChanges);
+    if (w.handle != INVALID_HANDLE_VALUE) g.changed = Clock::time_point{};
 }
 
-void NoteFolderChange(Clock::time_point now) {
-    if (g.watch == INVALID_HANDLE_VALUE || WaitForSingleObject(g.watch, 0) != WAIT_OBJECT_0) return;
+void NoteFolderChange(Watch& w, Clock::time_point now) {
+    if (w.handle == INVALID_HANDLE_VALUE || WaitForSingleObject(w.handle, 0) != WAIT_OBJECT_0) return;
     g.changed = now;
-    if (FindNextChangeNotification(g.watch)) return;
-    FindCloseChangeNotification(g.watch);  // the folder went away
-    g.watch = INVALID_HANDLE_VALUE;
+    if (FindNextChangeNotification(w.handle)) return;
+    FindCloseChangeNotification(w.handle);  // the folder went away
+    w.handle = INVALID_HANDLE_VALUE;
 }
 
 // lists the pack once its folder is watched, then again once its files changed and settled; true when listed
 bool UpdatePackFiles() {
     Clock::time_point now = Clock::now();
-    EnsureWatch();
-    NoteFolderChange(now);
+    for (Watch& w : g.watches) {
+        EnsureWatch(w);
+        NoteFolderChange(w, now);
+    }
     if (!g.changed || now - *g.changed < kSettle) return false;
     g.changed.reset();
+    g.files.clear();
+    std::error_code ec;
+    if (g_mod_packs)
+        for (const fs::path& dir : g_mod_packs())
+            if (fs::is_directory(dir, ec)) ListPack(dir);
     ListPack(g.pack_dir);
     std::lock_guard l(g.lock);
     g.revision++;

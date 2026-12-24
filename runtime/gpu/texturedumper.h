@@ -12,6 +12,12 @@
 // and textures\dumps\ gets each texture once as a PNG or DDS file to edit or upscale.
 namespace gpu::texturedumper {
 
+// A title with mods of its own sets both before the first frame: the folder its mods are in, watched for changes as
+// textures\replacement\ is, and the texture folders in it. An image in one of them counts over textures\replacement\,
+// and the first folder that has a texture's image gives it.
+inline std::filesystem::path (*g_mod_root)() = nullptr;
+inline std::vector<std::filesystem::path> (*g_mod_packs)() = nullptr;
+
 // rows tightly packed, block rows for the BC formats
 struct Level {
     std::vector<uint8_t> px;
