@@ -95,6 +95,22 @@ file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
 # SDL's headers go to the input code alone (it is linked LINK_ONLY)
 set_source_files_properties(${XBE_SDK_DIR}/runtime/core/input.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
 
+# -fixup-byte-word-insts=false: clang 18 turns a byte load merged into a register ("mov al, [eax]" as recompiled:
+# (eax & 0xFFFFFF00) | byte) into a zero-extending load on some paths, losing the upper 24 bits. A clang without the
+# option (17 to 23 have it) builds without it
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "-mllvm -fixup-byte-word-insts=false")
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+check_cxx_source_compiles("int f() { return 0; }" XBE_HAS_FIXUP_OPTION)
+unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+unset(CMAKE_REQUIRED_FLAGS)
+set(XBE_SAFE_CODE)
+if(XBE_HAS_FIXUP_OPTION)
+    set(XBE_SAFE_CODE "SHELL:-mllvm -fixup-byte-word-insts=false")
+    # the player's PC builds the game's code with the same clang and flags
+    set_source_files_properties(${XBE_SDK_DIR}/runtime/app/game_code.cpp PROPERTIES COMPILE_DEFINITIONS XBE_FIXUP_OPTION)
+endif()
+
 # One executable per recompiled image: the SDK runtime, XBE_HOST_SOURCES shared by every image of the game, and
 # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay
 # loads: built here from config/<config> (partitions as that config sets them, library = "<target>.dll"), while a
@@ -134,7 +150,7 @@ function(add_xbe_image target xbe config partitions game_dir)
     set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON ARCHIVE_OUTPUT_DIRECTORY ${XBE_COMPILER_DIR})
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime ${GEN})
     target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR})
-    target_compile_options(${target} PRIVATE -fno-strict-aliasing)
+    target_compile_options(${target} PRIVATE -fno-strict-aliasing ${XBE_SAFE_CODE})
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
     target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus Vulkan::Headers $<LINK_ONLY:SDL3::SDL3-static> d3d11 d3d12 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
     target_link_libraries(${target} PRIVATE ${GEN}/code.lib delayimp)
@@ -152,8 +168,8 @@ function(add_xbe_image target xbe config partitions game_dir)
     target_include_directories(${target}_code PRIVATE ${XBE_SDK_DIR}/runtime ${GEN})
     target_include_directories(${target}_code SYSTEM PRIVATE ${XBE_SDK_DIR}/runtime/cpu/freestanding)
     target_compile_definitions(${target}_code PRIVATE X86_GAME_CODE)
-    target_compile_options(${target}_code PRIVATE -fms-compatibility-version=19.40 -O2 -fno-strict-aliasing -nostdinc
-        -nostdinc++ -w)
+    target_compile_options(${target}_code PRIVATE -fms-compatibility-version=19.40 -O2 -fno-strict-aliasing
+        ${XBE_SAFE_CODE} -nostdinc -nostdinc++ -w)
     target_link_libraries(${target}_code PRIVATE ${target})
     target_link_options(${target}_code PRIVATE -fuse-ld=lld -Wl,/noentry,/nodefaultlib,/opt:noicf
         -Wl,/def:${GEN}/exports.def)
