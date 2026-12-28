@@ -1,12 +1,14 @@
 @echo off
 setlocal
-set "GAME_TITLE=Game Title"
+rem the game's main xbe in assets
 set "GAME_XBE=default.xbe"
-set "GAME_EXE=Game"
-title %GAME_TITLE% - Build
 cd /d "%~dp0"
 echo.
-echo   %GAME_TITLE% - build
+rem named after this folder
+for %%i in (.) do (
+    title %%~nxi - Build
+    echo   %%~nxi - build
+)
 echo   ================================================
 echo.
 
@@ -42,30 +44,36 @@ if not defined TOOLS_OK (
 for /f "tokens=*" %%v in ('clang++ --version ^| findstr /i version') do echo       %%v
 
 rem symbols
+:symbols
 echo [2/3] XDK symbols
-cmake --preset release >nul || goto :fail
-findstr /b /l /c:"[symbols]" config\game.toml >nul 2>nul && echo       config\game.toml already written && goto :game
-cmake --build out\build\release --target xbe_symbols >nul || goto :fail
-rem the configure step wrote where the SDK is
-if not exist out\build\release\sdk_dir.txt echo       out\build\release\sdk_dir.txt was not written, update the SDK. && goto :fail
-set /p SDK=<out\build\release\sdk_dir.txt
 if not exist config mkdir config
-"%OUT%\xbe_symbols.exe" assets\%GAME_XBE% "%SDK%\xdk" --library %GAME_EXE%.dll --out config\game.toml || goto :fail
+cmake --preset release "-DGAME_XBE=%GAME_XBE%" >nul || goto :fail
+cmake --build out\build\release --target xbe_symbols >nul || goto :fail
+rem writes config\game.toml, later builds add what a newer SDK finds
+cmake --build out\build\release --target symbols || goto :fail
 
 rem game
 :game
 echo [3/3] Game code
 echo       first build recompiles %GAME_XBE%, expect 30 to 90 minutes ...
 cmake --build out\build\release || goto :fail
+rem the configure step wrote the exe's name from config\game.toml
+set /p GAME_EXE=<out\build\release\game_exe.txt
 
 echo.
-echo   %GAME_TITLE% built.
+echo   %GAME_EXE% built.
 echo   out\build\release\%GAME_EXE%.exe
 echo.
 if defined CI exit /b 0
 choice /c YN /n /m "  Play now? [Y/N] "
-if not errorlevel 2 (start "" /d "%OUT%" "%OUT%\%GAME_EXE%.exe") else (pause)
-exit /b 0
+if errorlevel 2 (pause & exit /b 0)
+start "" /wait /d "%OUT%" "%OUT%\%GAME_EXE%.exe"
+rem left by the game when it reaches code the recompiler missed, the configure step takes it
+if not exist "%OUT%\missed.txt" exit /b 0
+echo.
+echo   The game reached code the recompiler missed. Building again with it.
+echo.
+goto :symbols
 
 rem helpers
 :setuptools

@@ -17,7 +17,7 @@ namespace input {
 
 namespace {
 
-// a controller takes the lowest free port when it is plugged in and keeps it until it is unplugged
+// a controller takes the lowest free slot when it is plugged in and keeps it until it is unplugged
 std::mutex g_lock;
 bool g_sdl = false;
 SDL_Gamepad* g_pads[4] = {};
@@ -32,6 +32,7 @@ bool IsPlayStation(SDL_Gamepad* pad) {
     default: return false;
     }
 }
+thread_local uint16_t t_polled = 0;
 
 void AddPad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
@@ -51,6 +52,12 @@ void RemovePad(SDL_JoystickID id) {
         g_pads[i] = nullptr;
         LOGI("input: controller %d unplugged", i + 1);
     }
+}
+
+// the settings say which slot is on a port
+SDL_Gamepad* PadOn(int port) {
+    int slot = port >= 0 && port < app::Settings::kPorts ? app::Get().players[port].pad : -1;
+    return slot >= 0 ? g_pads[slot] : nullptr;
 }
 
 // once a millisecond at most, however many ports and threads read
@@ -99,7 +106,7 @@ Pad Poll(int port) {
     {
         std::lock_guard lock(g_lock);
         UpdatePads();
-        if (SDL_Gamepad* pad = port >= 0 && port < 4 ? g_pads[port] : nullptr) {
+        if (SDL_Gamepad* pad = PadOn(port)) {
             p.connected = true;
             constexpr SDL_GamepadButton kButtons[] = {
                 SDL_GAMEPAD_BUTTON_DPAD_UP,   SDL_GAMEPAD_BUTTON_DPAD_DOWN,  SDL_GAMEPAD_BUTTON_DPAD_LEFT,
@@ -129,20 +136,50 @@ Pad Poll(int port) {
             if (used) g_playstation = IsPlayStation(pad) ? 1 : 0;
         }
     }
+    t_polled = p.buttons;
+    // the keyboard and mouse stand in for a controller on their port, so the title never sees it unplugged
+    if (app::kGame.keyboard && port == app::KeyboardPort()) p.connected = true;
     if (app::kGame.pad) app::kGame.pad(port, p);
     return p;
 }
 
+uint16_t PolledButtons() { return t_polled; }
+
+bool AnyController() { return SDL_HasGamepad(); }
+
+bool PadConnected(int slot) {
+    std::lock_guard lock(g_lock);
+    UpdatePads();
+    return slot >= 0 && slot < 4 && g_pads[slot];
+}
+
+// the dpad's up or down while the left stick is pushed that way
+static uint16_t StickUpOrDown(SDL_Gamepad* pad) {
+    constexpr int kFar = 0x4000;  // half way out
+    int x = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
+    int y = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);  // y down
+    if (std::abs(y) < kFar || std::abs(x) > std::abs(y)) return 0;
+    return y < 0 ? 0x0001 : 0x0002;
+}
+
 uint16_t HeldOnAnyController() {
-    constexpr std::pair<SDL_GamepadButton, uint16_t> kFaceButtons[] = {
+    constexpr std::pair<SDL_GamepadButton, uint16_t> kButtons[] = {
+        {SDL_GAMEPAD_BUTTON_DPAD_UP, 0x0001},   {SDL_GAMEPAD_BUTTON_DPAD_DOWN, 0x0002},
+        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, 0x0004}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, 0x0008},
+        {SDL_GAMEPAD_BUTTON_START, 0x0010},     {SDL_GAMEPAD_BUTTON_BACK, 0x0020},
+        {SDL_GAMEPAD_BUTTON_LEFT_STICK, 0x0040}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, 0x0080},
+        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 0x0100}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, 0x0200},
         {SDL_GAMEPAD_BUTTON_SOUTH, 0x1000}, {SDL_GAMEPAD_BUTTON_EAST, 0x2000},
         {SDL_GAMEPAD_BUTTON_WEST, 0x4000},  {SDL_GAMEPAD_BUTTON_NORTH, 0x8000}};
     std::lock_guard lock(g_lock);
     UpdatePads();
     uint16_t held = 0;
-    for (SDL_Gamepad* pad : g_pads)
-        for (auto [button, mask] : kFaceButtons)
-            if (pad && SDL_GetGamepadButton(pad, button)) held |= mask;
+    for (SDL_Gamepad* pad : g_pads) {
+        if (!pad) continue;
+        held |= StickUpOrDown(pad);
+        for (auto [button, mask] : kButtons)
+            if (SDL_GetGamepadButton(pad, button)) held |= mask;
+    }
     return held;
 }
 
@@ -152,7 +189,7 @@ bool PlayStationPadInUse() { return g_playstation.load() == 1; }
 void Rumble(int port, uint16_t left, uint16_t right) {
     if (app::kGame.rumble) app::kGame.rumble(port, left, right);
     std::lock_guard lock(g_lock);
-    if (port >= 0 && port < 4 && g_pads[port]) SDL_RumbleGamepad(g_pads[port], left, right, 0);
+    if (SDL_Gamepad* pad = PadOn(port)) SDL_RumbleGamepad(pad, left, right, 0);
 }
 
 }  // namespace input

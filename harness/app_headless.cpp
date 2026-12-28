@@ -25,6 +25,8 @@ bool Widescreen() {
     return !(asked > 0.0f) || asked >= 1.5f;
 }
 
+float FrameAspect() { return kGame.frame_aspect ? kGame.frame_aspect() : Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f; }
+
 std::filesystem::path ExeDir() {
     static const std::filesystem::path dir = std::filesystem::current_path();
     return dir;
@@ -51,7 +53,10 @@ std::recursive_mutex& UiLock() {
     return m;
 }
 
-void Pace() {}
+void Pace(uint32_t) {}
+void WaitForFocus() {}
 void LimitNextFrame(uint32_t) {}
+void LoadUiFont(std::vector<uint8_t>) {}
+void LoadUiFont(PictureFont) {}
 
 }  // namespace app

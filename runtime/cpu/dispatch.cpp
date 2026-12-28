@@ -8,16 +8,16 @@
 #include <windows.h>
 #endif
 
-#include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <unordered_set>
 #include <vector>
 
+#include "app/app.h"
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 #include "kernel/kernel.h"
@@ -125,21 +125,6 @@ void Init() {
     LOGI("dispatch: %zu functions over %08X..%08X", n, g_lo, g_hi);
 }
 
-// the guest function whose recompiled code holds host address pc, 0 if none: the profiler names samples by it
-uint32_t GuestAt(uintptr_t pc) {
-    static std::once_flag once;
-    static std::vector<std::pair<uintptr_t, uint32_t>> starts;
-    std::call_once(once, [] {
-        for (const X86FuncMapping* m = g_mappings; m && m->host; m++)
-            starts.push_back({reinterpret_cast<uintptr_t>(m->host), m->guest});
-        std::sort(starts.begin(), starts.end());
-    });
-    auto it = std::upper_bound(starts.begin(), starts.end(), std::pair<uintptr_t, uint32_t>{pc, 0xFFFFFFFFu});
-    if (it == starts.begin()) return 0;
-    --it;
-    return pc - it->first < (1u << 20) ? it->second : 0;
-}
-
 X86Func* Find(uint32_t guest) {
     if (guest >= g_lo && guest < g_hi) return g_table[guest - g_lo];
     return nullptr;
@@ -161,6 +146,13 @@ uint32_t HostThunk(X86Func* fn) {
 uint32_t KernelThunkAddress(uint32_t ordinal) { return kKernelThunkBase + ordinal * 4; }
 
 }  // namespace dispatch
+
+// beside the executable, where the next build takes it from (cmake/XbeRecomp.cmake)
+static void RecordMissed(uint32_t target) {
+    std::ofstream f(app::ExeDir() / "missed.txt", std::ios::app);
+    f << std::hex << g_entry << " " << target << "\n";
+    LOGE("%08X is in missed.txt now, build again to recompile it", target);
+}
 
 void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     ctx.last_icall = target;
@@ -188,7 +180,7 @@ void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
     }
     uint32_t ret = kernel::R32(ctx.esp);
     LOGE("indirect call to %08X has no recompiled function (return address %08X, esp %08X)", target, ret, ctx.esp);
-    LOGE("add 0x%X to [functions] in the image's config/*.toml and rebuild", target);
+    if (dispatch::InCode(target)) RecordMissed(target);
     x86_trap(ctx, ret, "indirect call to unknown code");
 }
 
@@ -263,16 +255,21 @@ uint32_t CallGuest(X86Context& ctx, uint32_t fn, const uint32_t* args, size_t co
 }  // namespace kernel
 
 namespace kernel {
-// return addresses found on the guest stack, the cheapest way to place a guest event
+std::vector<StackEntry> GuestStack(const X86Context& ctx, int words) {
+    std::vector<StackEntry> out;
+    for (int i = 0; i < words; i++) {
+        uint32_t offset = uint32_t(i) * 4;
+        if (!mem::IsCommitted(ctx.esp + offset)) break;
+        uint32_t v = R32(ctx.esp + offset);
+        if (dispatch::InCode(v)) out.push_back({offset, v});
+    }
+    return out;
+}
+
 void LogGuestStack(X86Context& ctx, int words) {
     LOGE("  eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X", ctx.eax, ctx.ecx, ctx.edx, ctx.ebx,
          ctx.esp, ctx.ebp, ctx.esi, ctx.edi);
-    for (int i = 0; i < words; i++) {
-        uint32_t a = ctx.esp + uint32_t(i) * 4;
-        if (!mem::IsCommitted(a)) break;
-        uint32_t v = R32(a);
-        if (dispatch::InCode(v)) LOGE("  [esp+%03X] %08X", i * 4, v);
-    }
+    for (const StackEntry& e : GuestStack(ctx, words)) LOGE("  [esp+%03X] %08X", e.offset, e.returns_to);
 }
 }  // namespace kernel
 
@@ -306,12 +303,21 @@ void x86_priv(X86Context& ctx, uint32_t va, const char* what) {
     (void)ctx;
 }
 
+// debug titles print through OutputDebugString; the other services (prompt, symbol loads) have no debugger to answer
+void x86_debug_service(X86Context& ctx) {
+    constexpr uint32_t kPrint = 1;
+    if (ctx.eax == kPrint) {
+        std::string text = kernel::ReadAnsiString(ctx.ecx);
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+        LOGR("debug print: %s", text.c_str());
+    }
+    ctx.eax = 0;
+}
+
 // the guest measured time against a 733.33 MHz time stamp counter
 uint64_t x86_rdtsc() {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    auto ns = duration_cast<nanoseconds>(steady_clock::now() - start).count();
-    uint64_t sec = uint64_t(ns) / 1000000000ull, rem = uint64_t(ns) % 1000000000ull;
+    uint64_t ns = uint64_t(kernel::GuestNs());
+    uint64_t sec = ns / 1000000000ull, rem = ns % 1000000000ull;
     return sec * 733333333ull + rem * 733333333ull / 1000000000ull;
 }
 

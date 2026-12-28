@@ -12,12 +12,11 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
-#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -92,10 +91,6 @@ constexpr float kDepthFar = 0;
 // Windows HDR: an HDR10 swap chain shows SDR as Windows does; SDR white in nits when Windows can't tell
 constexpr DXGI_FORMAT kHdr10Format = DXGI_FORMAT_R10G10B10A2_UNORM;
 constexpr float kDefaultPaperNits = 200.0f;
-// the HDR setting (app::Settings::hdr): the peak when neither the display nor the setting tells, and the most a
-// display is believed to reach
-constexpr float kDefaultPeakNits = 1000;
-constexpr float kMaxDisplayPeak = 4000;
 
 // D3DBLEND, the console uses GL values
 constexpr uint32_t kBlendDestColor = 0x306;  // D3DBLEND_DESTCOLOR
@@ -129,8 +124,9 @@ struct PsoKey {
     int32_t zbias;
     float zslope;
     uint32_t rtfmt;
-    uint32_t sprite;  // DrawShaders::sprite
-    uint32_t msaa;    // samples of a multisampled target, 0 without
+    uint32_t sprite;   // DrawShaders::sprite
+    uint32_t samples;  // of the bound targets
+    uint32_t unclipped;  // no clipping at the near and far planes, set by RenderHooks::Pipeline
     uint32_t sun;     // drawn into the shadow picture with its depth
 };
 
@@ -142,13 +138,19 @@ struct BlitOptions {
     float mul = 1;            // colour scale
     DXGI_FORMAT rtv = kBgra;  // the target's format
     bool over = false;        // premultiplied over the target, which keeps its alpha
-    uint32_t samples = 1;     // the target's
+    const float* colour = nullptr;  // FrameColour's rows, then through BlitColourHlsl
 };
 
 // the last targets EnsureTarget and FindTarget marked used, so target_used_ is written once a frame each
 struct UsedTarget {
     uint32_t data = 0;
     uint64_t frame = UINT64_MAX;
+};
+
+// the target LatchTargetWrite last looked at, and DirtyMarks then
+struct WriteLatch {
+    const TargetBase* target = nullptr;
+    uint64_t marks = 0;
 };
 
 // a draw's shaders: what they are made from, their cache keys, the hashes Compile returned and the compiled blobs
@@ -158,27 +160,11 @@ struct DrawShaders {
     bool fixed_transform = false;  // fixed function on untransformed vertices: the shader reads matrices and lights
     bool sprite = false;           // a program's points drawn as point sprites (SpriteHlsl)
     FixedKey fk;
+    uint32_t variant = 0;  // ShaderHooks::VertexVariant
     uint64_t vkey = 0;
     uint64_t vh = 0;
     uint64_t pkey = 0;
     uint64_t ph = 0;
-    ID3DBlob* vs_code = nullptr;
-    ID3DBlob* ps_code = nullptr;
-    bool vs_late = false;  // no code yet: left for the threads (LateShader)
-    bool ps_late = false;
-};
-
-// A shader no session has compiled, of a draw that can wait for it (a backend's CanWait): its source, until one of
-// the threads has compiled it for a pipeline, or a draw that can't wait has. Whoever asks first does the work, under
-// `lock`, so it is done once.
-struct LateShader {
-    uint64_t hash = 0;  // Compile's, or ShaderHash
-    std::string src;
-    const char* entry = nullptr;
-    const char* profile = nullptr;
-    std::mutex lock;
-    bool tried = false;     // under lock
-    Microsoft::WRL::ComPtr<ID3DBlob> code;  // under lock: none once tried when it does not compile
 };
 
 // the render target's console size in pixels, or the depth buffer's without one
@@ -193,10 +179,11 @@ struct StageInfo {
     bool rt[4] = {};            // stage samples a render target
     bool smooth[4] = {};        // a target made larger (g_boost): read between its texels whatever the title's filter
     float k[4] = {1, 1, 1, 1};  // Extension::Sample's k
-    float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
     bool mirror = false;        // stage 0's texture is one the title marked as mirroring (texture_override::kMirror)
     bool sky = false;           // or as the dome of its sky (kSky)
     bool sky_layer = false;     // or as a layer of its sky the renderer's clouds stand in for (kSkyLayer)
+    float wide[4] = {};         // kTexWide: host texels per console texel of the target, 0 otherwise
+    float wide_box[4] = {};     // kTexWide: console texels across the box each tap averages
 };
 
 // a smaller depth surface's console size, above the address bits
@@ -209,7 +196,7 @@ constexpr float kUpscaledMin = 1.01f;  // host texels per console texel past rou
 
 // a P8 texture's palette: its colours, their address (part of the texture's key) and their hash, all 0 without one
 struct StagePalette {
-    uint32_t colours[256] = {};
+    const uint32_t* colours = nullptr;
     uint32_t va = 0;
     uint64_t hash = 0;
 };
@@ -222,6 +209,7 @@ constexpr uint32_t kTaddressWrap = 1;
 constexpr uint32_t kTaddressClamp = 3;
 
 constexpr uint32_t kQuadVertices = 6;  // a quad drawn as two triangles
+constexpr uint32_t kQuadCorners = 4;
 
 constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
 
@@ -270,31 +258,87 @@ uint32_t GuestPitch(uint32_t width);
 uint32_t SimpleState(const State& s, uint32_t method);
 TexKind TextureKind(const TextureDesc& d);
 void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePalette& palette);
+uint64_t HashTexture(const TextureDesc& d);  // of every byte in guest memory
+// for the capture: guest memory no longer holds the bytes uploaded, the change check missed a write.
+// textures: a renderer's, by data address with the palette's above
+template <class Textures>
+bool StaleTexture(const Textures& textures, const State& s, int stage, const TextureDesc& d) {
+    StagePalette palette;
+    ReadStagePalette(s, stage, d, palette);
+    auto it = textures.find(uint64_t(palette.va | d.sign) << 32 | d.data);
+    return it != textures.end() && it->second.whole && HashTexture(d) != it->second.whole;
+}
 
 // targets
 uint64_t MemSig(uint32_t data, uint32_t total);
 bool Changed(const TargetBase& t);
 bool LatchCpuWrite(TargetBase& t);
+// LatchCpuWrite for the target a draw binds: skipped while it is the same one with no lock since
+bool LatchTargetWrite(WriteLatch& latch, TargetBase& t);
 std::vector<uint8_t> LatchCpuChanges(TargetBase& t);
 uint64_t TargetMapKey(uint32_t data, bool depth);
+// the depth target whose words a 32 bit colour texture over its memory reads, the last written there; null for none.
+// targets: a renderer's, whose keys may carry sizes and the hooks' bits
+template <class Targets>
+auto* FindDepthWords(Targets& targets, const TextureDesc& d, const FormatInfo& fi) {
+    typename Targets::mapped_type* z = nullptr;
+    if (fi.depth || fi.swizzled || fi.bits != 32 || d.cube || d.depth != 1) return z;
+    for (auto& [key, t] : targets) {
+        if (!t.depth || t.data != d.data || !t.written || (z && z->written > t.written)) continue;
+        // locked since: titles load pictures over a depth buffer they have done with
+        if (DirtyEpoch(t.data) <= t.epoch) z = &t;
+    }
+    return z;
+}
+// a texture's levels drawn one by one as surfaces, each a target of its own, level 0 first
+constexpr uint32_t kDrawnLevelsMax = 16;
+template <class Target>
+struct DrawnLevels {
+    Target* level[kDrawnLevelsMax] = {};
+    uint32_t count = 0;
+    uint64_t newest = 0;  // the last write of any
+};
+// those of d, whose level 0 is t; only that one when level 1 was never drawn
+template <class Targets, class Target>
+DrawnLevels<Target> FindDrawnLevels(Targets& targets, const TextureDesc& d, Target& t) {
+    DrawnLevels<Target> out{.level = {&t}, .count = 1, .newest = t.written};
+    // the host texture has no level past its last halving
+    while (out.count < std::min(d.levels, kDrawnLevelsMax) && std::max(t.w, t.h) >> out.count) {
+        auto it = targets.find(TargetMapKey(d.data + LevelOffset(d, out.count), false));
+        if (it == targets.end() || it->second.fmt != t.fmt) break;
+        out.newest = std::max(out.newest, it->second.written);
+        out.level[out.count++] = &it->second;
+    }
+    return out;
+}
 RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1);
 RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h);
 
 // shaders and pipeline keys
 DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count);
+bool QuadsOneByOne(const State& s, uint32_t prim, uint32_t count);
 void EnsureProgramHash(const State& s);
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh);
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh);
 std::string SpriteHlsl();
 void KeyBlend(const State& s, PsoKey& k);
+// an unblended draw with no pixel shader or depth test
+bool PlainCopy(const State& s);
+// after a draw that writes depth: which path laid it, for the EQUAL passes over it
+void LatchDepthPath(TargetBase& ds, bool program, const Assembled& a);
 void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k);
 void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k);
+// a draw's key for drawing it again into a target of format fmt alone, untested and unblended
+PsoKey RedrawKey(PsoKey k, DXGI_FORMAT fmt);
 bool UnitTexcoords(const Assembled& a);
-bool ReadsUnitTexcoords(const State& s, const Assembled& a);
+void FillQuadConstants(const Assembled& a, DrawConstants& c);
 bool AnyStageWraps(const State& s);
 D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a);
 bool SpriteOnStage3(const State& s, uint32_t prim);
 State SpriteStageZero(const State& s);
+
+// console texels across the box each tap on target t averages in a pass into rt, 0 for a plain tap
+float TapBox(const State& s, int stage, const TargetBase& t, const TargetBase& rt, uint32_t guest_w);
 
 // draw constants
 void FillSurfaceConstants(const State& s, GuestExtent size, DrawConstants& c);
@@ -303,6 +347,8 @@ void FillCombinerConstants(const State& s, DrawConstants& c);
 void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, DrawConstants& c);
 // target_scale: host pixels per console pixel of the bound target
 float RenderTargetShift(const State& s, const DrawShaders& sh, float target_scale);
+// host pixels a draw into the target moves right and down
+float PixelOffset(const TargetBase& target, uint32_t guest_w, uint32_t guest_h);
 // rt_shift: RenderTargetShift, for the stages that read a target
 void FillTextureConstants(const State& s, const StageInfo& stages, float rt_shift, DrawConstants& c);
 void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c);
@@ -314,6 +360,12 @@ GuestPoint ReadGuestPoint(uint32_t points, uint32_t i);
 DrawnRect ReadDrawnRect(uint32_t src_rects, uint32_t dst_points, uint32_t i);
 UINT ScaleUnsigned(int32_t v, float sc);
 
+// a captured draw: its line in frame.txt and its occlusion query
+struct CountedLine {
+    uint32_t line;
+    uint32_t query;
+};
+
 // one F3 frame capture: every draw in a text file, each target as the frame leaves it, the textures it read
 struct CaptureLog {
     FILE* file = nullptr;
@@ -321,7 +373,9 @@ struct CaptureLog {
     uint32_t i = 0;   // the next line's number
     uint32_t rt = 0;  // surface data of the target the frame is drawing to
     std::unordered_set<uint32_t> seen;     // textures saved
+    std::unordered_set<uint32_t> levels;   // textures whose lower levels were saved
     std::unordered_set<uint64_t> shaders;  // shaders written
+    std::vector<CountedLine> counted;
 };
 // a draw as its capture line has it: ds the depth surface bound, 0 without
 struct DrawCall {
@@ -347,16 +401,6 @@ struct FramePlace {
 };
 FramePlace PlaceFrame(float w, float h);
 
-// Backend::HoldFrame's bookkeeping: presents show the last picture drawn until the title draws again
-struct FrameHold {
-    bool drew = false;     // the frame had a draw, a clear or a copy
-    bool on = false, pending = false;
-    uint64_t from = 0;
-    uint32_t shown = 0;    // the guest frame buffer last presented
-    // at a present, before drew is cleared: the frame presented last (shown) is to be shown again
-    bool Again(uint64_t presents);
-};
-
 // w x h BGRA pixels, rows top down, as a 32 bit .bmp
 bool WriteBmpFile(const std::filesystem::path& path, uint32_t w, uint32_t h, const uint8_t* px);
 // gpu::g_screenshot: px, the w x h window's picture in BGRA, cut to the frame's picture (PlaceFrame's) and saved as a
@@ -373,69 +417,24 @@ void WriteFrameSave(const FrameSave& save, std::vector<uint8_t>& px, const char*
 // the output showing monitor mon, false when no adapter has it; Windows' SDR brightness there in nits
 bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc);
 float SdrWhiteNits(HMONITOR mon);
-// kHdrHlsl hdr10's p0 from the settings: paper white (else sdr_white, Windows' SDR content brightness) and the peak
-// (else display_peak, the display's own, 0 when it does not tell) in nits, and the black level as the shadows' power
-struct HdrLevels {
-    float paper, peak, power;
+// HDR10 output: a display with Windows HDR on, its peak and SDR white in nits
+struct HdrDisplay {
+    bool on = false;
+    float peak = 1000;
+    float paper = kDefaultPaperNits;
 };
-HdrLevels HdrSettingLevels(float sdr_white, float display_peak);
+// the window's display, looked up again when the window moves to another or Windows switches HDR; render thread
+class HdrWatch {
+public:
+    const HdrDisplay& Update();
 
-// Compiled shaders, and lists of what a backend made from them, kept beside the exe across sessions in the
-// shader_cache folder. A shader is a file named by the backend's hash of its source, entry point and profile; ext
-// tells Direct3D's bytecode ("dxbc": the Direct3D 12 backend keeps its own there in the same form, and the two
-// share them) from Vulkan's ("spv"). A list is records one after another behind a header that tells whether they
-// are this build's. The version changes when the compile flags or the HLSL generators change in a way the source
-// hash misses.
-namespace shader_cache {
-
-constexpr uint32_t kVersion = 1;      // (d3d12.cpp's kShaderCacheVersion)
-constexpr size_t kListMax = 32768;    // records in a list: no more are kept
-
-std::filesystem::path Dir();
-bool Load(uint64_t hash, const char* ext, ID3DBlob** code);
-void Save(uint64_t hash, const char* ext, ID3DBlob* code);
-
-struct ListHeader {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t record_size;
-    uint32_t pad;
+private:
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory_;  // one made before Windows HDR was switched no longer tells
+    HMONITOR mon_ = nullptr;
+    HdrDisplay display_;
 };
-
-// A list's records as earlier sessions left them, and the list opened for this session's to follow; null when it is
-// full or can't be opened. A list of another build is started again.
-template <typename T>
-FILE* OpenList(const char* what, uint32_t magic, std::vector<T>& records) {
-    char name[48];
-    std::snprintf(name, sizeof(name), "%s_%u.bin", what, kVersion);
-    std::filesystem::path path = Dir() / name;
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const ListHeader want{magic, kVersion, uint32_t(sizeof(T)), 0};
-    bool keep = false;
-    if (FILE* f = _wfopen(path.c_str(), L"rb")) {
-        ListHeader got{};
-        keep = std::fread(&got, 1, sizeof(got), f) == sizeof(got) && !std::memcmp(&got, &want, sizeof(want));
-        uintmax_t read = sizeof(got);
-        T r;
-        while (keep && records.size() < kListMax && std::fread(&r, 1, sizeof(r), f) == sizeof(r)) {
-            read += sizeof(r);
-            records.push_back(r);
-        }
-        std::fclose(f);
-        if (records.size() >= kListMax) return nullptr;
-        // a record cut short by a session that ended while writing it: dropped, so the next lands whole
-        uintmax_t size = keep ? std::filesystem::file_size(path, ec) : 0;
-        if (keep && !ec && size != read) std::filesystem::resize_file(path, read, ec);
-    }
-    FILE* f = _wfopen(path.c_str(), keep ? L"ab" : L"wb");
-    if (f && !keep) {
-        std::fwrite(&want, sizeof(want), 1, f);
-        std::fflush(f);
-    }
-    return f;
-}
-
-}  // namespace shader_cache
+bool HdrOn();  // any thread: what the last look up found
+// GameInfo::frame_colour or the colour blind setting as three float4 rows, w 1; false leaves rows as they were
+bool FrameColour(float rows[12]);
 
 }  // namespace gpu

@@ -5,12 +5,9 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
-#include <utility>
 #include <vector>
 
-namespace input {
-struct Pad;
-}
+#include "app/game_info.h"
 
 // the host side: window, settings
 namespace app {
@@ -27,33 +24,41 @@ inline const char* RendererName(Renderer r) {
 Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
 
 struct Settings {
+    // what a player's controller port has plugged in: the keyboard and mouse, a controller, or both
+    struct Port {
+        bool keyboard = false;
+        int pad = -1;  // controller slot 0-3, -1 for none
+    };
+    static constexpr int kPorts = 4;
+
+    std::string monitor;  // a Monitor::device, empty for the primary
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+    bool fps_counter = false;        // drawn by the F10 panel, games with their own menu draw theirs
+    uint32_t colour_blind = 0;       // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
     bool vsync = true;
-    uint32_t aniso = 0;              // 0 as the game asks
-    uint32_t msaa = 0;               // samples a pixel of the scene: 0 off, 2, 4 or 8
+    bool hdr_output = true;          // HDR10 on a display with Windows HDR on
+    uint32_t msaa = 0;               // samples a pixel, 0 off
     bool smaa = false;               // SMAA over the finished frame
+    uint32_t aniso = 0;              // 0 off
     Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
-    // audio::kOutputAuto (0), Stereo, Surround or Mono. Stereo unless asked: the mix this port has always played;
-    // automatic would switch a PC with 5.1 speakers to the console's surround mix
-    uint32_t audio_output = 1;
-    // HDR10 output, on a display Windows has HDR switched on for (on any other the picture is the SDR one as ever)
-    bool hdr = false;
-    uint32_t hdr_peak = 0;    // the display's brightest white in nits; 0 is what the display reports
-    uint32_t hdr_paper = 0;   // white of the menus, the HUD and the picture's SDR range in nits; 0 is Windows' own
-                              // "SDR content brightness"
-    uint32_t hdr_black = 10;  // shadows: 10 as they are, under it darker, over it lighter, 0 to 20
+    bool async_shaders = true;         // draws wait for new shaders off the render thread, settings file only
+    bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
+    uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
+    Port players[kPorts] = {{true, 0}, {false, 1}, {false, 2}, {false, 3}};  // guest ports 0 to 3
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
 };
 
 Settings& Get();
 void Load();
 void Save();
+bool GameKeepsPlayers();  // GameInfo::save writes player1 itself: the runtime then leaves the ports alone
+int KeyboardPort();       // the port the settings give the keyboard and mouse, -1 for none
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
 void ApplyDisplay();  // any thread
@@ -62,22 +67,23 @@ struct Mode {
 };
 Mode Desktop();
 Mode Output();
+Mode CachedOutput();  // Output, cheap enough to ask every frame
+struct Monitor {
+    std::string device;  // \\.\DISPLAY1
+    int number;          // Windows' own number for it
+    Mode desktop;
+    bool primary;
+};
+std::vector<Monitor> Monitors();               // the connected ones in number order, never empty
+void* FindMonitor(const std::string& device);  // HMONITOR, the primary for empty or an unplugged one
 float RenderScale(uint32_t guest_height);
 // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV.
 // A title with a setting of its own for the picture's shape tells it in g_asked_shape (width over height, 0 for none),
 // which then decides instead of the output: under 3:2 a 4:3 TV, else a widescreen one.
 inline std::atomic<float> g_asked_shape{0.0f};
 bool Widescreen();
-// The shape (width over height) of the picture the frame is shown as: 16:9 on a widescreen output, 4:3 on another.
-// A title that draws its frame for a window of another shape asks for that shape (g_frame_shape, 0 for none; 3:2 at
-// the least), and the frame is then shown as a picture of it: a window of that shape is filled, another has bars.
-// The window's own shape is here for the title to read, 0 until there is one.
-inline std::atomic<float> g_window_shape{0.0f}, g_frame_shape{0.0f};
-inline float ShownShape() {
-    if (!Widescreen()) return 4.0f / 3.0f;
-    float frame = g_frame_shape.load(std::memory_order_relaxed);
-    return frame > 0.0f ? std::max(1.5f, frame) : 16.0f / 9.0f;
-}
+// the window's own shape (width over height), for the title to read, 0 until there is one
+inline std::atomic<float> g_window_shape{0.0f};
 // The part of the frame that is shown: a title whose menus sit in a band of the frame, with black above and below,
 // shows only the band. top and bottom are fractions of the frame's height (0 and 1: all of it, as ever). The band
 // keeps its shape (the frame is a 4:3 picture): on a window less wide than the band, up to `side` of the frame's
@@ -124,11 +130,9 @@ inline bool FrameBandView(float width, float height, FrameView& out) {
     return true;
 }
 
-// HDR: what the renderer found, for a title's menu to tell. The window's display has Windows HDR on; the frame is
-// going out as HDR10; the peak the display reports and Windows' SDR content brightness, in nits (0 not known).
-inline std::atomic<bool> g_hdr_display{false}, g_hdr_out{false};
-inline std::atomic<float> g_hdr_display_peak{0.0f}, g_hdr_sdr_white{0.0f};
-inline constexpr uint32_t kHdrBlackLevels = 20;  // Settings::hdr_black's most
+// the title's thread, once per presented frame: the shape it is shown at, GameInfo::frame_aspect, else the console's
+// 16:9 or 4:3
+float FrameAspect();
 
 std::filesystem::path ExeDir();
 // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc
@@ -154,44 +158,19 @@ bool StartHandover();   // window thread, at launch; true: the game window start
 bool HandingOver();
 void FinishHandover();  // any thread but the window thread's: opens the game window, lets the old instance go
 
+// ui_font.cpp: the game's own .ttf for ImGui, sized for the screen. At boot, before a renderer takes ImGui's texture;
+// none keeps ImGui's
+void LoadUiFont(std::vector<uint8_t> ttf);
+void LoadUiFont(PictureFont font);
+float PanelTextPixels(float screen_height);
+
 // held around ImGui: the window thread's messages and the renderer's frame
 std::recursive_mutex& UiLock();
 
-// what the game repo defines once
-struct Option {  // a setting in the settings file, flag or value
-    const char* key;
-    bool* flag;
-    uint32_t* value;
-};
-struct GameInfo {
-    const wchar_t* title;        // window and splash
-    const wchar_t* short_title;  // message boxes
-    const wchar_t* name;         // window classes, crash dumps, handover event
-    const char* log;             // log prefix
-    const char* settings;        // settings file beside the exe
-    const wchar_t* splash;       // .bmp or .png beside the exe
-    const wchar_t* missing;      // message when neither the game files nor a disc image are found
-    std::vector<std::pair<const char*, const char*>> images;  // xbe file name, executable name
-    std::vector<Option> options;
-    // the settings file's toml::table, for what options cannot hold
-    void (*load)(const void* table);
-    void (*save)(void* table);
-    void (*init)();                // after the settings load, before the window and boot
-    void (*loaded)();              // image in memory, before its entry runs
-    void (*window)(void* hwnd);    // the game window is up, before boot
-    // window thread, each message after ImGui's; true returns result instead of the host's handling
-    bool (*message)(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);
-    void (*ui)(double fps);        // each frame inside the ImGui frame, UiLock held
-    void (*pad)(int port, input::Pad& pad);  // a polled pad before the game gets it
-    void (*rumble)(int port, uint16_t& left, uint16_t& right);
-    // xbe file name, SHA-1: other releases the executable runs, each from its own [xbe] named config
-    std::vector<std::pair<const char*, const char*>> releases;
-};
-extern const GameInfo kGame;
-
-// sleeps out the rest of the frame for the fps cap
-void Pace();
+// sleeps out the rest of the frame for the fps cap; the rate the title asks Direct3D for, 0 when not known
+void Pace(uint32_t title_rate = 0);
 // the next Pace holds that frame to at most fps, for titles that show one movie frame a frame
 void LimitNextFrame(uint32_t fps);
+void WaitForFocus();  // the title's thread, before a present: pause_on_focus_loss
 
 }  // namespace app

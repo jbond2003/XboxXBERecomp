@@ -9,6 +9,10 @@
 #include "app/app.h"
 #include "gpu/state.h"
 
+namespace kernel {
+struct HostPicture;
+}
+
 namespace gpu {
 
 // D3DCLEAR flags as the XDK defines them
@@ -31,6 +35,7 @@ enum : uint32_t {
     // Not a D3DCLEAR value: the clouds' shadows and the sky's colour in the shade are laid over the scene
     // (d3d::CloudShade), kShadeRects of floats
     kClearShade = 0x2000,
+    kClearEffects = 0x3F00,  // any of those
 };
 constexpr uint32_t kOcclusionRects = 4;
 constexpr uint32_t kSunRects = 6;
@@ -59,8 +64,12 @@ public:
     // until the title draws again, presents show the last picture drawn: a stopped movie's frame buffers each hold
     // another of its pictures, and presents with nothing drawn would flick between them
     virtual void HoldFrame() {}
+    // RenderHooks::Command
+    virtual void Command(const State& /*s*/, uint32_t /*id*/, const float* /*p*/, uint32_t /*n*/) {}
     // the CPU is about to touch this resource's memory: write GPU results back first
     virtual void Sync(uint32_t data_va, uint32_t size) = 0;
+    // a target's picture at the size the host drew it, false when there is none
+    virtual bool ReadPicture(uint32_t /*data_va*/, kernel::HostPicture& /*out*/) { return false; }
     // a lock that does not wait for the GPU (NOOVERWRITE): a result a frame or two old is what the console gives too
     virtual void SyncLate(uint32_t data_va) = 0;
     // SyncLate in two for the render thread: DeliverLate (any thread) writes the newest finished copy to guest memory,
@@ -98,7 +107,7 @@ bool D3D12Supported();
 bool VulkanSupported();
 // a title that offers Direct3D 12 alone sets this before its first frame: no setting, swap or giving way names another
 inline bool g_d3d12_only = false;
-// the renderer a setting gets: always Direct3D 12 with an extension, which is written for it, or for such a title
+// the renderer a setting gets
 app::Renderer Renderer(app::Renderer setting);
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting);  // Renderer(setting)'s backend
 // the same backend driven from a thread of its own: calls return once recorded
@@ -124,9 +133,6 @@ inline std::atomic<float> g_gun_reach{0.0f};
 inline std::atomic<float> g_gun_clear{0.0f};
 // A title holds SMAA off while this is set: its menus' text, drawn sharp, is softened by it
 inline std::atomic<bool> g_smaa_off{false};
-// A draw of the world whose shader or pipeline no session has made is left out of the frames, a few of them, while
-// other threads make these, where the frame would have waited for them. Cleared: every draw waits for its own.
-inline std::atomic<bool> g_late_shaders{true};
 // A square render target of this console size (0: none) is made this many times larger still than the render scale
 // makes it, up to 4096 host pixels: a title's shadow picture laid over more of the world than it was made for
 inline std::atomic<uint32_t> g_boost_size{0};
@@ -139,7 +145,10 @@ inline std::atomic<bool> g_sun_depth_ok{false};
 // did not hold the part asked for: the title draws that part again (d3d::kSunStill)
 inline std::atomic<uint32_t> g_sun_static_lost{0};
 
-// F3: save the next frame, every draw and target, under diag::CaptureDir
+// render thread: the shape of the frame being presented, asked for when the title presented it
+inline float g_shown_aspect = 4.0f / 3.0f;
+
+// F3: save the next frame, every draw and target; stays set while the title presents nothing
 inline std::atomic<bool> g_capture{false};
 // A screenshot key of the title's: the next picture shown is saved as it is in the window, at the window's own size
 // with its black bars left out, as a .png named by the time under screenshots\ beside the exe

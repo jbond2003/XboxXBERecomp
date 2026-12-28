@@ -6,6 +6,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xbe/xbe.h"
@@ -32,6 +33,7 @@ struct Config {
     std::vector<std::string> code_prefixes;
     uint32_t partitions = 128;
     std::map<uint32_t, std::string> functions;  // extra entry points
+    std::set<std::pair<uint32_t, uint32_t>> missed;  // an image's entry point, code the game reached in it unrecompiled
     // names the host binds to: functions it replaces and data it reads; 0 = not in this image
     std::map<std::string, uint32_t> symbols, data;
     // [xbe] named: the [symbols] and [names] functions take those names, not their address, so one executable binds
@@ -75,6 +77,8 @@ public:
         return s && va >= s->va + s->rsize;
     }
     bool Decode(uint32_t va, ZydisDecodedInstruction& insn, ZydisDecodedOperand* ops) const;
+    // the int3 after int 0x2D, which the kernel's debug service steps over
+    bool AfterDebugService(uint32_t va) const;
     const Insn* InsnAt(uint32_t va) const {
         auto it = insns_.find(va);
         return it == insns_.end() ? nullptr : &it->second;

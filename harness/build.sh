@@ -25,7 +25,7 @@ CXX=${CXX:-clang++}; JOBS=${JOBS:-$(nproc)}
 # -fixup-byte-word-insts=false: clang 18 turns a byte load merged into a register ("mov al, [eax]" as recompiled:
 # (eax & 0xFFFFFF00) | byte) into a zero-extending load on some paths, losing the upper 24 bits
 BASE="-std=c++20 -march=x86-64-v2 -fno-strict-aliasing -mllvm -fixup-byte-word-insts=false"
-HOST="$BASE -O1 -g -I$REPO/src -I$RT -I$GEN -I$H -I$H/compat -DXBE_RAW_VERTICES=0 -DXBE_RENDER_THREAD=0"
+HOST="$BASE -O1 -g -I$REPO/src -I$RT -I$GEN -I$H -I$H/compat -include $H/compat/wide.h"
 
 # generated code, an object rebuilt only when its partition is newer
 export CXX BASE RT GEN GEN_OBJ
@@ -34,7 +34,7 @@ ls "$GEN"/x86_recomp.*.cpp "$GEN"/x86_func_mapping.cpp | xargs -P "$JOBS" -I{} s
     $CXX $BASE -O1 -g0 -w -I"$RT" -I"$GEN" -c {} -o "$o.tmp" && mv "$o.tmp" "$o"'
 
 others=$(ls "$GEN/.." | grep -vx "$(basename "$GEN")" | paste -sd'|' -)
-SRC=$(ls "$RT"/*/*.cpp | grep -Ev "/runtime/app/|/core/input.cpp|/audio/xaudio2.cpp|/gpu/(d3d11|d3d12|vulkan|vulkan_api|spirv|backend_common).cpp")
+SRC=$(ls "$RT"/*/*.cpp | grep -Ev "/runtime/app/|/core/input.cpp|/audio/xaudio2.cpp|/gpu/(d3d11|d3d12|vulkan|vulkan_api|spirv|backend_common|render_thread|shader_builds|capture).cpp")
 SRC="$SRC $(find "$REPO"/src -mindepth 2 -name '*.cpp' | sort | grep -Ev "/src/(${others:-^$})/" || true)"
 SRC="$SRC $(ls "$H"/*.cpp) ${EXTRA[*]}"
 for x in "${EXCL[@]}"; do SRC=$(echo $SRC | tr ' ' '\n' | grep -Ev -- "$x"); done

@@ -1,7 +1,6 @@
 #include "gpu/backend_common.h"
 
 #include <d3d12.h>
-#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -10,11 +9,12 @@
 #include <ctime>
 #include <cwchar>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #include "app/app.h"
 #include "core/log.h"
-#include "gpu/ext.h"
+#include "gpu/capture.h"
 #include "gpu/texturedumper.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -24,6 +24,8 @@ namespace gpu {
 namespace {
 
 constexpr float kSdrWhiteUnit = 0.08f;  // Windows' SDR white level: 1000 is 80 nits
+constexpr float kMaxPeakNits = 4000;     // brighter is a display without calibration reporting PQ's 10000
+std::atomic<bool> g_hdr_on{false};
 
 constexpr uint32_t kFmtD16 = 0x2C;     // D3DFMT_D16
 constexpr uint32_t kFmtLinD16 = 0x30;  // D3DFMT_LIN_D16
@@ -54,6 +56,22 @@ std::string SpriteSizeHlsl(std::string s) {
 }
 
 constexpr uint32_t kZUseW = 2;  // D3DZB_USEW
+// the console's D3DCMP_EQUAL, D3DCMP_LESSEQUAL and D3DCMP_ALWAYS
+constexpr uint32_t kZEqual = 0x202;
+constexpr uint32_t kZLessEqual = 0x203;
+constexpr uint32_t kZAlways = 0x207;
+constexpr float kEqualNudge = 1.0f / 1024;  // of a pixel's depth, over the two transforms' rounding
+constexpr float kEqualSlope = 1.0f / 16;  // of a console pixel, the console's position grid
+
+// An EQUAL pass that only tests, after a first pass another transform path drew: the depths never match bit for bit.
+// Programs over programs do match, and EQUAL then skips the texels the first pass's alpha test cut out
+bool LooseEqual(const State& s, const Assembled& a, const TargetBase& ds) {
+    bool tests = s.rs[kRsZEnable] && SimpleState(s, kMZFunc) == kZEqual && !SimpleState(s, kMZWriteEnable);
+    bool program = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
+    if (program && ScreenPositions(s) && !ReadsViewportOffset(s.vs->program)) return false;  // see FixedKey::screen
+    bool other_path = program ? !ds.program_depth && !ds.program_meshes.contains(a.mesh) : a.pretransformed;
+    return tests && other_path;
+}
 
 bool OffsetsPolygons(const State& s, Topology topology) {
     return topology == Topology::Triangles && SimpleState(s, kMSolidOffsetEnable);
@@ -71,18 +89,19 @@ constexpr float kAlphaTestAlways = 7.0f;
 constexpr uint32_t kFogTableNone = 0;
 constexpr float kFogTableLinear = 3.0f;
 
-constexpr float kGlowBoxTexels = 3.0f;  // console texels across the box each wide tap averages
+constexpr float kShrinkBox = 3.0f;  // keeps the console glow chain's width and brightness
+constexpr float kBlurBox = 1.0f;    // a blur's taps are a console texel apart, their boxes meet
 
 void FillTexelConstants(int i, const TextureDesc& d, const StageInfo& stages, DrawConstants& c) {
     c.texsize[i][0] = float(d.width);
     c.texsize[i][1] = float(d.height);
     if (!stages.rt[i]) return;
     float k = stages.k[i];
-    // a 3 console texel box per tap keeps the console chain's glow width and brightness
     if (stages.wide[i] > 0) {
-        float n = std::ceil(kGlowBoxTexels * stages.wide[i] * 0.5f);
-        c.spread[i][0] = kGlowBoxTexels / (n * float(d.width) * k);
-        c.spread[i][1] = kGlowBoxTexels / (n * float(d.height) * k);
+        float box = stages.wide_box[i];
+        float n = std::ceil(box * stages.wide[i] * 0.5f);
+        c.spread[i][0] = box / (n * float(d.width) * k);
+        c.spread[i][1] = box / (n * float(d.height) * k);
         c.spread[i][2] = n;
     }
 }
@@ -185,13 +204,14 @@ constexpr uint32_t kMClipMax = 0x398;
 constexpr float kFallbackNear = 1.0f / 65536;  // of the far w, when no range is known
 
 // Fixed function clip w is the host's view depth over the projection's range; a program's is in buffer units up to
-// zscale, its near end the clip minimum the title sent
+// zscale, its near end the projection's scaled as GetProjectionViewportMatrix scales clip w, so both kinds of draw
+// meet at the same depth; without a projection range, the clip minimum the title sent
 WRange DrawWRange(const State& s, bool program) {
-    WRange r{0, s.zscale};
-    if (!program) {
-        r = ProjectionWRange(s.transforms[kTsProjection].data());
-    } else if (SimpleState(s, kMClipMax)) {
-        r.near_w = Bits(SimpleState(s, kMClipMin));
+    WRange r = ProjectionWRange(s.transforms[kTsProjection].data());
+    if (program) {
+        bool ranged = r.near_w > 0;
+        r = {r.near_w / r.far_w * s.zscale, s.zscale};
+        if (!ranged && SimpleState(s, kMClipMax)) r.near_w = Bits(SimpleState(s, kMClipMin));
     }
     if (r.near_w <= 0 || r.near_w >= r.far_w) r.near_w = r.far_w * kFallbackNear;
     return r;
@@ -213,17 +233,26 @@ constexpr uint32_t kPointY = 4;
 
 }  // namespace
 
+// Upscaled, plain taps skip the host texels between them and small lights come out as several copies
+float TapBox(const State& s, int stage, const TargetBase& t, const TargetBase& rt, uint32_t guest_w) {
+    if (t.gw > rt.gw || t.gh > rt.gh) return kShrinkBox;
+    bool same_size = t.gw == rt.gw && t.gh == rt.gh;
+    if (!same_size || t.gw >= guest_w) return 0;
+    // a blur reads its source through several stages, a copy through one
+    for (int i = 0; i < 4; i++) {
+        if (i != stage && s.textures[size_t(i)] == s.textures[size_t(stage)]) return kBlurBox;
+    }
+    return 0;
+}
+
 double PerfMs(PerfClock::time_point t) {
     return std::chrono::duration<double, std::milli>(PerfClock::now() - t).count();
 }
 
 Perf g_perf;
 
-// F3 captures only with diag::CaptureDir set
-bool CaptureOn() {
-    if (diag::CaptureDir().empty()) LOG_FIRST(1, "capture: set XBE_CAPTURE_DIR");
-    return !diag::CaptureDir().empty();
-}
+// F3 always captures: under XBE_CAPTURE_DIR when set, captures beside the exe otherwise
+bool CaptureOn() { return true; }
 
 float Bits(uint32_t v) {
     float f;
@@ -267,6 +296,8 @@ uint64_t MemSig(uint32_t data, uint32_t total) {
     return sig;
 }
 
+uint64_t HashTexture(const TextureDesc& d) { return Hash(kernel::HostPtr(d.data), TotalSize(d)); }
+
 // MemSig samples a big surface and misses small writes (XFONT text): after a Sync every byte is compared
 bool Changed(const TargetBase& t) {
     if (t.drawn || t.read.empty()) return false;
@@ -288,6 +319,13 @@ bool LatchCpuWrite(TargetBase& t) {
     if (sig == t.sig && !Changed(t)) return false;
     t.sig = sig;
     return true;
+}
+
+bool LatchTargetWrite(WriteLatch& latch, TargetBase& t) {
+    uint64_t marks = DirtyMarks();
+    if (latch.target == &t && latch.marks == marks) return false;
+    latch = {&t, marks};
+    return LatchCpuWrite(t);
 }
 
 // targets_ key of a surface's colour or depth target
@@ -338,6 +376,13 @@ TexKind TextureKind(const TextureDesc& d) {
     return kTex2D;
 }
 
+// a palette as last read, the colours past its size 0, and their hash
+struct PaletteCopy {
+    uint32_t colours[256] = {};
+    size_t bytes = 0;
+    uint64_t hash = 0;
+};
+
 // a P8 texture is decoded with the stage's palette: 256 colours, fewer by the size code in the top two bits
 void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePalette& palette) {
     constexpr uint32_t kFmtP8 = 0x0B;          // D3DFMT_P8
@@ -348,25 +393,48 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     uint32_t header = s.palettes[size_t(stage)];
     palette.va = mem::VirtualFromPhysical(kernel::R32(header + kPaletteData));
     uint32_t size_code = kernel::R32(header + kPaletteCommon) >> kPaletteSizeShift;
-    size_t bytes = (std::size(palette.colours) >> size_code) * sizeof(uint32_t);
-    std::memcpy(palette.colours, kernel::HostPtr(palette.va), bytes);
-    palette.hash = Hash(palette.colours, sizeof(palette.colours));
+    // compared every draw, hashed only when the colours changed
+    static std::unordered_map<uint32_t, PaletteCopy> copies;
+    PaletteCopy& copy = copies[palette.va];
+    size_t bytes = (std::size(copy.colours) >> size_code) * sizeof(uint32_t);
+    const void* now = kernel::HostPtr(palette.va);
+    if (copy.bytes != bytes || std::memcmp(copy.colours, now, bytes)) {
+        std::memset(copy.colours, 0, sizeof(copy.colours));
+        std::memcpy(copy.colours, now, bytes);
+        copy.bytes = bytes;
+        copy.hash = Hash(copy.colours, sizeof(copy.colours));
+    }
+    palette.colours = copy.colours;
+    palette.hash = copy.hash;
 }
 
 uint32_t SimpleState(const State& s, uint32_t method) {
     return s.simple[method >> 2];
 }
 
+// no depth test can reject its pixels
+static bool Untested(const State& s) {
+    return !s.rs[kRsZEnable] || SimpleState(s, kMZFunc) == kZAlways;
+}
+
+// a menu cut into pieces, a few quads in one draw: QuadHlsl keeps lines out of the seams, one quad at a time
+bool QuadsOneByOne(const State& s, uint32_t prim, uint32_t count) {
+    constexpr uint32_t kQuadList = 8;
+    constexpr uint32_t kMostVertices = 32;  // longer lists are text, its letters don't touch
+    return prim == kQuadList && count > kQuadVertices && count <= kMostVertices && s.textures[0] && Untested(s);
+}
+
 DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count) {
     DrawShaders sh;
     // a shader made from a declaration alone (no program) is the fixed function pipeline on those inputs
     sh.prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
-    // up to a quad with no depth test: it may be a pass over the whole target, see QuadHlsl; points never are
+    // up to a quad no depth test can reject: it may be a pass over the whole target, see QuadHlsl; points never are
     bool points = a.topology == Topology::Points;
-    sh.quad = count <= kQuadVertices && !s.rs[kRsZEnable] && !points;
+    sh.quad = count <= kQuadVertices && Untested(s) && !points;
     sh.fixed_transform = !sh.prog && !a.pretransformed;
     sh.sprite = points && sh.prog && s.rs[kRsPointSpriteEnable];
     if (!sh.prog) sh.fk = MakeFixedKey(s);
+    if (g_shader_hooks) sh.variant = g_shader_hooks->VertexVariant(s);
     return sh;
 }
 
@@ -382,15 +450,27 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (sh.quad) vkey ^= kQuadSalt;
     if (sh.sprite) vkey ^= kSpriteSalt;
     if (!sh.prog) vkey = Hash(&sh.fk, sizeof(sh.fk), vkey);
+    if (sh.variant) vkey = Hash(&sh.variant, sizeof(sh.variant), vkey);
     return vkey;
 }
 
-std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
+namespace {
+
+std::string ConsoleVertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (sh.prog) {
         std::string src = VertexProgramHlsl(s.vs->program, a.regs, a.decode);
+        // without c-37 the positions are the console's own, half a pixel right and down of every other draw here
+        if (!ReadsViewportOffset(s.vs->program)) src = UnoffsetHlsl(std::move(src));
         return sh.sprite ? SpriteSizeHlsl(std::move(src)) : src;
     }
     return FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
+}
+
+}  // namespace
+
+std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
+    std::string src = ConsoleVertexHlsl(s, a, sh);
+    return sh.variant ? g_shader_hooks->Vertex(std::move(src), sh.variant) : src;
 }
 
 void KeyBlend(const State& s, PsoKey& k) {
@@ -403,6 +483,20 @@ void KeyBlend(const State& s, PsoKey& k) {
     uint32_t cw = SimpleState(s, kMColorWriteEnable);
     // console ARGB bytes to Direct3D RGBA bits
     k.wmask = ((cw >> 16) & 1) | ((cw >> 8) & 1) << 1 | (cw & 1) << 2 | ((cw >> 24) & 1) << 3;
+}
+
+bool PlainCopy(const State& s) {
+    bool tests_depth = s.zs.header && s.rs[kRsZEnable];
+    return !s.ps && !SimpleState(s, kMBlendEnable) && !tests_depth;
+}
+
+void LatchDepthPath(TargetBase& ds, bool program, const Assembled& a) {
+    if (program) {
+        ds.program_meshes.insert(a.mesh);
+    } else {
+        ds.program_depth = false;
+        ds.program_meshes.erase(a.mesh);
+    }
 }
 
 void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k) {
@@ -422,6 +516,13 @@ void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, P
     }
     // polygon offset: the slope here, toward the camera is up on reversed depth; the units are in ReversedDepthHlsl
     if (OffsetsPolygons(s, a.topology)) k.zslope = -HostSlopeScale(s, ds);
+    // LooseEqual: in front or level passes, nudged toward the camera by kEqualNudge (FillDepthConstants) and this
+    // slope. A rasterizer bias is no use: it grows with the polygon's nearest corner, and a wall that starts by the
+    // camera then lights the pipes in front of its far end
+    if (ds && LooseEqual(s, a, *ds)) {
+        k.zfunc = kZLessEqual;
+        k.zslope = kEqualSlope * float(ds->w) / ds->gw;
+    }
 }
 
 void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k) {
@@ -429,6 +530,14 @@ void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k) {
     k.cull = cull != 0 && a.topology == Topology::Triangles;
     k.ccw = cull == kCullCw;  // culling clockwise leaves counter clockwise as the front
     k.fill = s.rs[kRsFillMode];
+}
+
+PsoKey RedrawKey(PsoKey k, DXGI_FORMAT fmt) {
+    k.has_rt = k.samples = 1;
+    k.rtfmt = fmt;
+    k.wmask = 0xF;
+    k.has_ds = k.zen = k.zwrite = k.sten = k.blend = 0;
+    return k;
 }
 
 // table mode none under a vertex program: oFog is the blend factor, passed on as linear fog from 1 to 0
@@ -456,6 +565,7 @@ void FillSurfaceConstants(const State& s, GuestExtent size, DrawConstants& c) {
     c.misc[1] = SimpleState(s, kMAlphaTestEnable) ? float(CmpFunc(SimpleState(s, kMAlphaFunc)) - 1) : kAlphaTestAlways;
     c.misc[2] = float(CmpFunc(s.rs[kRsShadowFunc]) - 1);
     c.misc[3] = s.rs[kRsSpecularEnable] ? 1.0f : 0.0f;
+    c.attr = s.attr;
 }
 
 void FillCombinerConstants(const State& s, DrawConstants& c) {
@@ -499,6 +609,23 @@ void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) 
     float vpm[16] = {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, v.max_z - v.min_z, 0, ox, oy, v.min_z, 1};
     float full[16];
     MatMul(wvp, vpm, full);
+    if (ScreenPositions(s)) {
+        // GetProjectionViewportMatrix's, multiplied in the order the title does, for the same bits
+        float hw = v.w * 0.5f;
+        float hh = v.h * 0.5f;
+        float screen[16] = {hw, 0, 0, 0, 0, -hh, 0, 0, 0, 0, (v.max_z - v.min_z) * s.zscale, 0, hw + v.x, hh + v.y,
+                            v.min_z * s.zscale, 1};
+        const float* p = s.transforms[kTsProjection].data();
+        float w_scale = 1.0f / ProjectionWRange(p).far_w * s.zscale;
+        float projection[16];
+        MatMul(p, screen, projection);
+        for (float& f : projection) f *= w_scale;
+        MatMul(wv, projection, full);
+        // the fog depth is scaled with the rest
+        c.fog[0] *= w_scale;
+        c.fog[1] *= w_scale;
+        c.fog[2] /= w_scale;
+    }
     Transpose(full, c.wvp);
     Transpose(wv, c.wv);
     // normals take the inverse transpose of the upper 3x3
@@ -521,18 +648,21 @@ void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c) {
 }
 
 // ReversedDepthHlsl's zparams: x the w buffer's scale (0 for a z buffer), y its far w, z the polygon offset in units of
-// the clip w for a w buffer, of depth for a z buffer
+// the clip w for a w buffer, of depth for a z buffer, w a LooseEqual pass's nudge
 void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, DrawConstants& c) {
     bool offset = OffsetsPolygons(s, Topology(k.topo));
     float units = offset ? Bits(SimpleState(s, kMDepthOffset)) : 0;
+    bool loose = k.zfunc == kZLessEqual && SimpleState(s, kMZFunc) == kZEqual;
+    if (loose) c.zparams[3] = kEqualNudge;
     if (s.rs[kRsZEnable] != kZUseW) {
         c.zparams[2] = units / s.zscale;
         return;
     }
-    WRange r = DrawWRange(s, sh.prog);
+    bool screen = sh.prog || (sh.fixed_transform && sh.fk.screen);  // clip w in buffer units
+    WRange r = DrawWRange(s, screen);
     c.zparams[0] = r.near_w / (r.far_w - r.near_w);
     c.zparams[1] = r.far_w;
-    c.zparams[2] = sh.prog ? units : units * r.far_w / s.zscale;
+    c.zparams[2] = screen ? units : units * r.far_w / s.zscale;
 }
 
 // A small draw whose every float2 input lies in 0..1: sprites, HUD pieces, text, full screen passes. The console's
@@ -561,21 +691,38 @@ bool UnitTexcoords(const Assembled& a) {
     return any;
 }
 
+// DrawConstants::quad of a quad whose positions are floats in the title's buffers
+void FillQuadConstants(const Assembled& a, DrawConstants& c) {
+    constexpr int kPositionRegister = 0;
+    const VertexElement& e = a.elements[kPositionRegister];
+    bool floats = e.format == DXGI_FORMAT_R32G32_FLOAT || e.format == DXGI_FORMAT_R32G32B32_FLOAT ||
+                  e.format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+    if (!a.vertices.empty() || !(a.regs & 1) || !floats || !a.vertex_count || a.vertex_count > kQuadVertices) return;
+    const VertexBuffer& vb = a.buffers[e.buffer];
+    if (!vb.src || !vb.stride || uint64_t(a.vertex_count) * vb.stride > vb.bytes) return;
+    float xy[2];
+    std::memcpy(xy, vb.src + e.offset, sizeof(xy));
+    float least[2] = {xy[0], xy[1]};
+    float most[2] = {xy[0], xy[1]};
+    for (uint32_t v = 1; v < a.vertex_count; v++) {
+        std::memcpy(xy, vb.src + size_t(v) * vb.stride + e.offset, sizeof(xy));
+        for (int i = 0; i < 2; i++) {
+            least[i] = std::min(least[i], xy[i]);
+            most[i] = std::max(most[i], xy[i]);
+        }
+    }
+    c.quad[0] = least[0];
+    c.quad[1] = least[1];
+    c.quad[2] = most[0];
+    c.quad[3] = most[1];
+}
+
 // UnitTexcoords only changes stages that wrap
 bool AnyStageWraps(const State& s) {
     for (const auto& t : s.tss) {
         if (t[kTssAddressU] == kTaddressWrap || t[kTssAddressV] == kTaddressWrap) return true;
     }
     return false;
-}
-
-// Whether UnitTexcoords may clamp the draw's wrapping stages: not for a vertex program drawn into the depth (the
-// world's), which makes coordinates of its own. A sea's come from the world's x and y, thousands of repeats across it,
-// while its vertices carry 0..1 for something else: clamped, the sea read one edge texel all over. What it is for, the
-// screen's flat pictures (a HUD drawn larger than the console's 480 lines), is drawn with the depth test off.
-bool ReadsUnitTexcoords(const State& s, const Assembled& a) {
-    bool program = !a.pretransformed && (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
-    return AnyStageWraps(s) && !(program && s.rs[kRsZEnable]);
 }
 
 D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a) {
@@ -658,24 +805,17 @@ void LogPerf() {
     static PerfClock::time_point perf_start = PerfClock::now();
     static uint64_t perf_frames = 0;
     perf_frames++;
-    static PerfClock::time_point previous = perf_start;
-    static bool have_previous = false;
-    static std::vector<double> intervals;  // present to present, ms
-    auto now = PerfClock::now();
-    if (have_previous) intervals.push_back(std::chrono::duration<double, std::milli>(now - previous).count());
-    have_previous = true;
-    previous = now;
     double el = PerfMs(perf_start);
     if (el >= 1000.0) {
         Perf& p = g_perf;
         double n = double(perf_frames);
         double host = p.draw + p.clear + p.copy + p.present + p.sync;
-        LOGR("perf: %.1f fps %.2f ms/frame | host %.2f (draw %.2f: assemble %.2f bind %.2f [check %.2f, upload %.2f] "
+        LOGI("perf: %.1f fps %.2f ms/frame | host %.2f (draw %.2f: assemble %.2f bind %.2f [check %.2f, upload %.2f] "
              "compile %.2f; clear %.2f copy %.2f sync %.2f present %.2f [swap %.2f wait %.2f]) other %.2f",
              n * 1000.0 / el, el / n, host / n, p.draw / n, p.assemble / n, p.bind / n, p.sig / n, p.texup / n,
              p.compile / n, p.clear / n, p.copy / n, p.sync / n, p.present / n, p.swap / n, p.wait / n,
              (el - host) / n);
-        LOGR("perf: title thread per frame: recording %.2f ms, waiting %.2f ms (%.1f waits: read-back %.2f "
+        LOGI("perf: title thread per frame: recording %.2f ms, waiting %.2f ms (%.1f waits: read-back %.2f "
              "resource %.2f fence %.2f flush %.2f copy %.2f, next frame %.2f) | read-backs waited for: %.1f lock, "
              "%.1f NOOVERWRITE",
              g_perf_capture_ns.exchange(0) / n / 1e6, g_perf_wait_ns.exchange(0) / n / 1e6,
@@ -684,32 +824,30 @@ void LogPerf() {
              g_perf_wait_kind_ns[3].exchange(0) / n / 1e6, g_perf_wait_kind_ns[4].exchange(0) / n / 1e6,
              g_perf_wait_kind_ns[5].exchange(0) / n / 1e6, g_perf_sync_block.exchange(0) / n,
              g_perf_sync_late.exchange(0) / n);
-        LOGR("perf: per frame %.0f draws (%.0f raw) %.0fk verts %.1f MB upload %.1f overflow | %.0f checks %.2f MB "
+        LOGI("perf: per frame %.0f draws (%.0f raw) %.0fk verts %.1f MB upload %.1f overflow | %.0f checks %.2f MB "
              "hashed | %.1f tex uploads %.2f MB, %.1f new tex, %.1f new targets, %.1f target uploads, %.1f shrinks, "
              "%.1f read-backs %.1f late | %llu shaders %llu psos this second",
              p.draws / n, p.raw / n, p.verts / n / 1000.0, p.upload / n / 1048576.0, p.overflow / n, p.sigs / n,
              p.sig_bytes / n / 1048576.0, p.texups / n, p.texup_bytes / n / 1048576.0, p.newtex / n,
              p.targets / n, p.rtups / n, p.shrinks / n, p.syncs / n, p.lates / n,
              (unsigned long long)p.shaders, (unsigned long long)p.psos);
-        if (!intervals.empty()) {
-            std::sort(intervals.begin(), intervals.end());
-            const auto percentile = [&](size_t percent) { return intervals[(intervals.size() - 1) * percent / 100]; };
-            const auto over = intervals.end() - std::upper_bound(intervals.begin(), intervals.end(), 1000.0 / 240);
-            LOGR("perf: present intervals p50 %.2f p95 %.2f p99 %.2f worst %.2f ms; over 240 fps budget %zu/%zu",
-                 percentile(50), percentile(95), percentile(99), intervals.back(), size_t(over), intervals.size());
-            intervals.clear();
-        }
         g_perf = Perf{};
         perf_start = PerfClock::now();
         perf_frames = 0;
     }
 }
 
-// the XDK's screen space offset puts the console's positions half a pixel right and down of the host's, unless a
-// program writes them without c-37; render target reads move back that far (TexUv)
-float RenderTargetShift(const State& s, const DrawShaders& sh, float target_scale) {
-    bool offset = !sh.prog || ReadsViewportOffset(s.vs->program);
-    return offset ? -0.5f * target_scale : 0.0f;
+// the XDK's screen space offset puts the console's positions half a pixel right and down of the host's (VertexHlsl
+// takes it out of the programs that add it themselves); render target reads move back that far (TexUv)
+float RenderTargetShift(const State&, const DrawShaders&, float target_scale) {
+    return -0.5f * target_scale;
+}
+
+// At 640x480 a host pixel is a console pixel: without the console's half pixel, text would be read between its texels.
+// Upscaled it would only leave a gap at the left and top.
+float PixelOffset(const TargetBase& target, uint32_t guest_w, uint32_t guest_h) {
+    bool screen = target.gw == guest_w && target.gh == guest_h;
+    return screen && target.w == target.gw ? 0.5f : 0.0f;
 }
 
 // viewport covers the target, the guest viewport is in the shader; the scissor clips to it in w x h host pixels
@@ -767,9 +905,44 @@ void CaptureInputs(CaptureLog& cap, const State& s, const Assembled& a, const Dr
             fprintf(cap.file, "\n     c%d %g %g %g %g", r - kVsConstantBias, v[0], v[1], v[2], v[3]);
         }
     }
+    fprintf(cap.file, "\n     quad %g %g %g %g", c.quad[0], c.quad[1], c.quad[2], c.quad[3]);
+}
+
+constexpr uint32_t kCapturedLevels = 3;  // below level 0
+
+// a texture's lower levels as guest memory holds them, once: what far draws read
+void CaptureLevels(CaptureLog& cap, const State& s, int stage, const TextureDesc& d) {
+    if (Format(d.format).host != Host::BGRA8 || d.linear || d.cube || d.depth > 1) return;
+    if (d.levels < 2 || !cap.levels.insert(d.data).second) return;
+    StagePalette palette;
+    ReadStagePalette(s, stage, d, palette);
+    const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+    for (uint32_t l = 1; l < std::min(d.levels, kCapturedLevels + 1); l++) {
+        std::vector<uint8_t> px;
+        uint32_t pitch = 0;
+        DecodeLevel(d, l, 0, guest, palette.va ? palette.colours : nullptr, px, pitch);
+        char name[40];
+        snprintf(name, sizeof(name), "tex_%08X_level%u", d.data, l);
+        WriteBmp(cap, name, px, std::max(d.width >> l, 1u), std::max(d.height >> l, 1u));
+    }
+}
+
+// every draw: alpha test and combiner constants, then each stage's texture levels and sampler states
+void CaptureStages(CaptureLog& cap, const State& s, const DrawConstants& c) {
+    fprintf(cap.file, "\n     alpha func %g ref %g", c.misc[1], c.misc[0]);
     fprintf(cap.file, "\n     pc");
     for (size_t r = 0; r < std::size(c.pc); r++) {
         fprintf(cap.file, " (%.3f %.3f %.3f %.3f)", c.pc[r][0], c.pc[r][1], c.pc[r][2], c.pc[r][3]);
+    }
+    for (int i = 0; i < 4; i++) {
+        TextureDesc d;
+        if (!s.textures[size_t(i)] || !Describe(s.textures[size_t(i)], d)) continue;
+        const auto& t = s.tss[size_t(i)];
+        fprintf(cap.file, "\n     s%d levels %u palette %08X address %u %u filter %u %u %u lod %g max %u", i, d.levels,
+                s.palettes[size_t(i)], t[kTssAddressU], t[kTssAddressV], t[kTssMagFilter], t[kTssMinFilter],
+                t[kTssMipFilter], Bits(t[kTssMipLodBias]), t[kTssMaxMipLevel]);
+        fprintf(cap.file, " key %u %08X kill %u", t[kTssColorKeyOp], t[kTssColorKeyColor], t[kTssAlphaKill]);
+        CaptureLevels(cap, s, i, d);
     }
 }
 
@@ -788,16 +961,13 @@ void CaptureShader(CaptureLog& cap, const char* kind, uint64_t key, const std::s
 }  // namespace
 
 void StartCapture(CaptureLog& cap) {
-    SYSTEMTIME tm;
-    GetLocalTime(&tm);
-    char stamp[32];
-    snprintf(stamp, sizeof(stamp), "%02u%02u%02u", tm.wHour, tm.wMinute, tm.wSecond);
     std::error_code ec;
-    cap.dir = std::filesystem::weakly_canonical(app::ExeDir() / diag::CaptureDir() / stamp, ec);
+    cap.dir = g_capture_dir.empty() ? CaptureFolder() : g_capture_dir;
     std::filesystem::create_directories(cap.dir, ec);
     cap.file = _wfopen((cap.dir / "frame.txt").c_str(), L"w");
     cap.i = cap.rt = 0;
     cap.seen.clear();
+    cap.levels.clear();
     cap.shaders.clear();
 }
 
@@ -810,9 +980,10 @@ void WriteDrawLine(CaptureLog& cap, const State& s, const DrawCall& d, const Pso
             c.pc[0][3]);
 }
 
-// small draws: their inputs and constants; then ends the draw's line
+// small draws: their inputs and constants; every draw: its stages; then ends the draw's line
 void EndDrawLine(CaptureLog& cap, const State& s, const Assembled& a, uint32_t count, const DrawConstants& c) {
     if (count <= kQuadVertices) CaptureInputs(cap, s, a, c);
+    CaptureStages(cap, s, c);
     fputc('\n', cap.file);
 }
 
@@ -861,7 +1032,7 @@ bool WriteBmpFile(const std::filesystem::path& path, uint32_t w, uint32_t h, con
 }
 
 FramePlace PlaceFrame(float w, float h) {
-    float aspect = app::ShownShape();
+    float aspect = g_shown_aspect;
     float vw = std::min(w, h * aspect);
     float vh = vw / aspect;
     FramePlace at{(w - vw) / 2, (h - vh) / 2, vw, vh, {0, 0, 1, 1}};
@@ -870,19 +1041,6 @@ FramePlace PlaceFrame(float w, float h) {
         at = {view.x, view.y, view.w, view.h, {view.u, view.v, view.uw, view.vh}};
     }
     return at;
-}
-
-bool FrameHold::Again(uint64_t presents) {
-    constexpr uint64_t kHoldPresents = 600;  // a hold lasts until a frame draws again, ten seconds at most
-    bool start = pending;
-    pending = false;
-    if (start) {
-        on = true;
-        from = presents;
-    } else if (on && (drew || presents - from > kHoldPresents)) {
-        on = false;
-    }
-    return on && !drew && shown;
 }
 
 void SaveWindowPicture(const std::vector<uint8_t>& px, uint32_t w, uint32_t h) {
@@ -926,7 +1084,7 @@ void WriteFrameSave(const FrameSave& save, std::vector<uint8_t>& px, const char*
     LOGR("%s: frame saved as %s, %ux%u", api, save.path.filename().string().c_str(), w, bottom - top);
 }
 
-app::Renderer Renderer(app::Renderer setting) { return g_extension || g_d3d12_only ? app::Renderer::D3D12 : setting; }
+app::Renderer Renderer(app::Renderer setting) { return g_d3d12_only ? app::Renderer::D3D12 : setting; }
 
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
     switch (Renderer(setting)) {
@@ -964,17 +1122,6 @@ bool FindOutput(IDXGIFactory4* factory, HMONITOR mon, DXGI_OUTPUT_DESC1& desc) {
     return false;
 }
 
-HdrLevels HdrSettingLevels(float sdr_white, float display_peak) {
-    const app::Settings& set = app::Get();
-    float paper = set.hdr_paper ? float(set.hdr_paper) : sdr_white;
-    paper = std::clamp(paper, 40.0f, 1000.0f);
-    float peak = set.hdr_peak ? float(set.hdr_peak) : display_peak > 0 ? display_peak : kDefaultPeakNits;
-    peak = std::clamp(peak, paper, 10000.0f);
-    // the black level's twenty steps: the shadows by a power from the root of 2 (darker) to 1 over it (lighter)
-    float level = float(std::min(set.hdr_black, app::kHdrBlackLevels)) / float(app::kHdrBlackLevels);
-    return {paper, peak, std::pow(2.0f, 0.5f - level)};
-}
-
 // Windows' SDR content brightness on monitor mon, in nits
 float SdrWhiteNits(HMONITOR mon) {
     MONITORINFOEXW info{};
@@ -1003,55 +1150,76 @@ float SdrWhiteNits(HMONITOR mon) {
         white.header.size = sizeof(white);
         white.header.adapterId = paths[i].targetInfo.adapterId;
         white.header.id = paths[i].targetInfo.id;
-        // a level of 0 is no answer: paper white at 0 nits would be a black picture
-        if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS || !white.SDRWhiteLevel) break;
+        if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS) break;
         return float(white.SDRWhiteLevel) * kSdrWhiteUnit;
     }
     return kDefaultPaperNits;
 }
 
-namespace shader_cache {
+const HdrDisplay& HdrWatch::Update() {
+    HMONITOR mon = MonitorFromWindow(static_cast<HWND>(app::Window()), MONITOR_DEFAULTTONEAREST);
+    if (factory_ && mon == mon_ && factory_->IsCurrent()) return display_;
+    mon_ = mon;
+    if (!factory_ || !factory_->IsCurrent()) {
+        factory_.Reset();
+        CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_));
+    }
+    DXGI_OUTPUT_DESC1 desc{};
+    bool found = factory_ && FindOutput(factory_.Get(), mon, desc);
+    display_ = {};
+    display_.on = found && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    if (found && desc.MaxLuminance > 0 && desc.MaxLuminance <= kMaxPeakNits) display_.peak = desc.MaxLuminance;
+    display_.paper = SdrWhiteNits(mon);
+    g_hdr_on = display_.on;
+    LOGR("Display HDR: %s, peak %.0f nits, SDR white %.0f nits", display_.on ? "on" : "off", display_.peak,
+         display_.paper);
+    return display_;
+}
 
-std::filesystem::path Dir() { return app::ExeDir() / "shader_cache"; }
+bool HdrOn() { return g_hdr_on; }
 
 namespace {
-std::filesystem::path ShaderPath(uint64_t hash, const char* ext) {
-    char name[48];
-    std::snprintf(name, sizeof(name), "%016llx_%u.%s", (unsigned long long)hash, kVersion, ext);
-    return Dir() / name;
+
+// Machado 2009 simulation at full severity, then Fidaner's daltonize, which moves the difference the eye loses into
+// channels it still sees. Protanopia, deuteranopia, tritanopia
+constexpr float kColourBlindSimulate[3][9] = {
+    {0.152286f, 1.052583f, -0.204868f, 0.114503f, 0.786281f, 0.099216f, -0.003882f, -0.048116f, 1.051998f},
+    {0.367322f, 0.860646f, -0.227968f, 0.280085f, 0.672501f, 0.047413f, -0.011820f, 0.042940f, 0.968881f},
+    {1.255528f, -0.076749f, -0.178779f, -0.078411f, 0.930809f, 0.147602f, 0.004733f, 0.691367f, 0.303900f},
+};
+constexpr float kColourBlindShift[3][9] = {
+    {0, 0, 0, 0.7f, 1, 0, 0.7f, 0, 1},
+    {0, 0, 0, 0.7f, 1, 0, 0.7f, 0, 1},
+    {1, 0, 0.7f, 0, 1, 0.7f, 0, 0, 0},
+};
+
+// identity + shift * (identity - simulate); false when the setting is off
+bool ColourBlindMatrix(float m[9]) {
+    uint32_t mode = std::min(app::Get().colour_blind, 3u);
+    if (!mode) return false;
+    const float* sim = kColourBlindSimulate[mode - 1];
+    const float* shift = kColourBlindShift[mode - 1];
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            float lost = 0;
+            for (int k = 0; k < 3; k++) lost += shift[r * 3 + k] * (float(k == c) - sim[k * 3 + c]);
+            m[r * 3 + c] = float(r == c) + lost;
+        }
+    }
+    return true;
 }
+
 }  // namespace
 
-bool Load(uint64_t hash, const char* ext, ID3DBlob** code) {
-    std::error_code ec;
-    std::filesystem::path path = ShaderPath(hash, ext);
-    uintmax_t size = std::filesystem::file_size(path, ec);
-    if (ec || !size || size > (16u << 20)) return false;
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) return false;
-    Microsoft::WRL::ComPtr<ID3DBlob> blob;
-    bool ok = SUCCEEDED(D3DCreateBlob(SIZE_T(size), &blob)) &&
-              std::fread(blob->GetBufferPointer(), 1, size_t(size), f) == size_t(size);
-    std::fclose(f);
-    if (ok) *code = blob.Detach();
-    return ok;
+bool FrameColour(float rows[12]) {
+    float m[9];
+    auto matrix = app::kGame.frame_colour ? app::kGame.frame_colour : ColourBlindMatrix;
+    if (!matrix(m)) return false;
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) rows[r * 4 + c] = m[r * 3 + c];
+        rows[r * 4 + 3] = 1;
+    }
+    return true;
 }
-
-// (written under another name first: a session that ends meanwhile leaves no half a shader)
-void Save(uint64_t hash, const char* ext, ID3DBlob* code) {
-    std::error_code ec;
-    std::filesystem::path path = ShaderPath(hash, ext);
-    std::filesystem::create_directories(path.parent_path(), ec);
-    std::filesystem::path temp = path;
-    temp += L".tmp";
-    FILE* f = _wfopen(temp.c_str(), L"wb");
-    if (!f) return;
-    bool ok = std::fwrite(code->GetBufferPointer(), 1, code->GetBufferSize(), f) == code->GetBufferSize();
-    ok = std::fclose(f) == 0 && ok;
-    if (ok) std::filesystem::rename(temp, path, ec);
-    if (!ok || ec) std::filesystem::remove(temp, ec);
-}
-
-}  // namespace shader_cache
 
 }  // namespace gpu

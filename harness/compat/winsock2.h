@@ -1,5 +1,6 @@
 #pragma once
 // harness only: Winsock names on POSIX sockets
+#include <chrono>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
@@ -85,3 +86,7 @@ inline void ws_opt(int& level, int& opt) {
 }
 inline int setsockopt(SOCKET s, int lv, int o, const char* v, int l) { ws_opt(lv, o); return ::setsockopt(s, lv, o, static_cast<const void*>(v), socklen_t(l)); }
 inline int getsockopt(SOCKET s, int lv, int o, char* v, int* l) { ws_opt(lv, o); socklen_t n = socklen_t(*l); int r = ::getsockopt(s, lv, o, v, &n); *l = int(n); return r; }
+inline unsigned long long GetTickCount64() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}

@@ -110,6 +110,19 @@ void Decommit(uint32_t va, uint32_t size) {
 
 bool IsCommitted(uint32_t va) { return InPhysical(va) || g_committed[va >> 12] != 0; }
 
+void EachCommitted(const std::function<void(uint32_t va, uint32_t size)>& run) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    uint32_t first = 0;
+    // nothing lies past the write combined view, physical memory again
+    for (uint32_t va = kUserLow; va <= kWriteCombineBase; va += kPage) {
+        bool on = va < kWriteCombineBase && IsCommitted(va);
+        if (on && !first) first = va;
+        if (on || !first) continue;
+        run(first, va - first);
+        first = 0;
+    }
+}
+
 // first fit allocator over a guest range
 class Ranges {
 public:
@@ -191,15 +204,6 @@ public:
     uint32_t SizeOf(uint32_t a) const {
         auto it = used_.find(a);
         return it == used_.end() ? 0 : it->second;
-    }
-
-    // bytes from a to the end of the allocation holding it, 0 outside any
-    uint32_t Remaining(uint32_t a) const {
-        auto it = used_.upper_bound(a);
-        if (it == used_.begin()) return 0;
-        --it;
-        uint64_t end = uint64_t(it->first) + it->second;
-        return a < end ? uint32_t(end - a) : 0;
     }
 
     uint64_t Used() const {
@@ -422,15 +426,6 @@ uint32_t AllocationSize(uint32_t va) {
     return 0;
 }
 
-uint32_t AllocationRemaining(uint32_t va) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    if (uint32_t s = g_contig.Remaining(va)) return s;
-    if (uint32_t s = g_system.Remaining(va)) return s;
-    uint32_t start;
-    if (Reservation* r = FindReservation(va, &start)) return r->size - (va - start);
-    return 0;
-}
-
 uint32_t PhysicalFromVirtual(uint32_t va) {
     if (InPhysical(va)) return va & (kPhysicalSize - 1);
     return va;
@@ -439,6 +434,13 @@ uint32_t PhysicalFromVirtual(uint32_t va) {
 uint32_t VirtualFromPhysical(uint32_t pa) {
     if (pa < kPhysicalSize) return kContiguousBase | pa;
     return pa;
+}
+
+static uint32_t g_left_out = 0;  // pages
+
+void LeaveOut(uint32_t size) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    g_left_out += size / kPage;
 }
 
 Stats Query() {
@@ -451,7 +453,7 @@ Stats Query() {
     s.virtual_committed = uint32_t(vc);
     s.contiguous_used = uint32_t(g_contig.Used() / kPage);
     s.system_used = uint32_t(g_system.Used() / kPage);
-    uint64_t used = vc + s.contiguous_used + s.system_used;
+    uint64_t used = vc + s.contiguous_used + s.system_used - g_left_out;
     s.available_pages = used >= s.total_pages ? 0 : uint32_t(s.total_pages - used);
     return s;
 }
