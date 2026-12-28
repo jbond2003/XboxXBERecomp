@@ -5,8 +5,8 @@
 
 #include <dxgiformat.h>
 
-#include "core/diag.h"
 #include "core/log.h"
+#include "gpu/shaders.h"
 #include "kernel/kernel.h"
 
 namespace gpu {
@@ -75,12 +75,6 @@ void Convert(uint32_t type, const uint8_t* p, float* o) {
             break;
     }
 }
-
-// A/B switch: 0 converts every vertex on the CPU, the older path
-#ifndef XBE_RAW_VERTICES
-#define XBE_RAW_VERTICES 1
-#endif
-constexpr bool kRawVertices = XBE_RAW_VERTICES;
 
 // D3DVSDT type as the input assembler reads it: DXGI format, what the vertex shader does after, bytes the format reads
 struct HostElement {
@@ -222,11 +216,6 @@ const VertexShader* PickLayout(const State& s, VertexShader& fvf_layout) {
     return s.vs.get();
 }
 
-// D3DFVF: an FVF handle with position XYZRHW
-bool Pretransformed(const State& s) {
-    return !(s.vs_handle & 1) && (s.vs_handle & 0xE) == 0x4;
-}
-
 IndexBounds IndexRange(const uint8_t* ip, uint32_t count) {
     uint16_t lo16 = 0xFFFF;
     uint16_t hi16 = 0;
@@ -266,7 +255,12 @@ uint32_t StrideOf(const State& s, const VertexShader& layout, const VertexShader
     return st.stride ? st.stride : layout.stream_stride[size_t(in.stream)];
 }
 
-constexpr uint32_t kStrideAlign = 4;            // host streams are padded to dwords
+// guest address of a stream's first vertex
+uint32_t StreamData(const State::Stream& st) {
+    return mem::VirtualFromPhysical(kernel::R32(st.vb + kResData)) + st.offset;
+}
+
+constexpr uint32_t kStrideAlign = 4;            // the input assembler reads strides in dwords
 constexpr uint32_t kElementOffsetEnd = 0x10000;  // the element offset is stored as uint16_t
 
 bool RawReadable(const State& s, const Inputs& inputs) {
@@ -274,33 +268,49 @@ bool RawReadable(const State& s, const Inputs& inputs) {
         const auto& in = inputs.layout.inputs[size_t(inputs.regs[k])];
         HostElement he = HostFormat(in.type);
         uint32_t stride = StrideOf(s, inputs.layout, in);
-        bool readable = he.format && stride && in.offset < kElementOffsetEnd &&
-                        uint64_t(in.offset) + TypeBytes(in.type) <= stride &&
+        bool readable = he.format && stride && stride % kStrideAlign == 0 && in.offset < kElementOffsetEnd &&
                         in.offset % std::min<uint32_t>(he.bytes, 4) == 0;
         if (!readable) {
-            if (diag::Perf()) {
-                static uint32_t reports = 0;  // Assemble runs on the render thread
-                if (reports++ < 32)
-                    LOGR("vertex: converted on the CPU: v%d type %02X offset %u stride %u", inputs.regs[k], in.type,
-                         in.offset, stride);
-            }
+            LOG_FIRST(32, "vertex: converted on the CPU: v%d type %02X offset %u stride %u", inputs.regs[k], in.type,
+                      in.offset, stride);
             return false;
         }
     }
     return true;
 }
 
-// Sparse indices are gathered in draw order. Packed streams (MOHRS SHORT3 positions have a six-byte stride)
-// are padded without converting their attributes: a host SHORT4 fetch needs eight bytes and aligned rows.
+// every stream's vertex range lies in memory the guest has; the console's GPU reads whatever is past the end of its RAM,
+// the host would fault there, so such a draw is skipped
+bool RangeMapped(const State& s, const Inputs& inputs, const DrawRange& d) {
+    using namespace kernel;
+    constexpr uint64_t kPage = 0x1000;
+    constexpr int kMaxReports = 8;
+    static std::atomic<int> reports{0};
+    for (int k = 0; k < inputs.nregs; k++) {
+        const auto& in = inputs.layout.inputs[size_t(inputs.regs[k])];
+        const auto& st = s.streams[size_t(in.stream)];
+        uint32_t stride = StrideOf(s, inputs.layout, in);
+        uint32_t data = StreamData(st);
+        uint64_t lo = uint64_t(data) + uint64_t(d.first_vertex) * stride;
+        uint64_t hi = lo + uint64_t(d.span) * stride;
+        bool mapped = hi <= 0x100000000ull;
+        for (uint64_t p = lo & ~(kPage - 1); mapped && p < hi; p += kPage) mapped = mem::IsCommitted(uint32_t(p));
+        if (mapped) continue;
+        if (reports.fetch_add(1) < kMaxReports) {
+            LOGE("vertex: draw skipped, stream %d data %08X stride %u vertices %u to %u (prim %u, %u indices) past "
+                 "mapped memory", in.stream, data, stride, d.first_vertex, d.first_vertex + d.span - 1, d.prim, d.count);
+        }
+        return false;
+    }
+    return true;
+}
+
+// sparse indices: the vertices they read, copied in draw order
 void GatherVertices(const State& s, const DrawRange& d, const uint8_t* data, uint32_t stride,
-                    uint32_t host_stride, bool dense, std::vector<uint8_t>& g) {
-    uint32_t count = dense ? d.span : d.count;
-    g.resize(size_t(count) * host_stride);
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t vertex = dense ? d.first_vertex + i : DrawVertex(s, d, i);
-        uint8_t* dst = &g[size_t(i) * host_stride];
-        std::memcpy(dst, data + size_t(vertex) * stride, stride);
-        if (host_stride > stride) std::memset(dst + stride, 0, host_stride - stride);
+                    std::vector<uint8_t>& g) {
+    g.resize(size_t(d.count) * stride);
+    for (uint32_t i = 0; i < d.count; i++) {
+        std::memcpy(&g[size_t(i) * stride], data + size_t(DrawVertex(s, d, i)) * stride, stride);
     }
 }
 
@@ -310,21 +320,14 @@ int AddRawBuffer(const State& s, const VertexShader& layout, const VertexShader:
     using namespace kernel;
     const auto& st = s.streams[size_t(in.stream)];
     uint32_t stride = StrideOf(s, layout, in);
-    uint32_t host_stride = stride;
-    for (int r = 0; r < 16; r++) {
-        const auto& element = layout.inputs[size_t(r)];
-        if ((out.regs >> r & 1) && element.stream == in.stream)
-            host_stride = std::max(host_stride, element.offset + HostFormat(element.type).bytes);
-    }
-    host_stride = (host_stride + kStrideAlign - 1) & ~(kStrideAlign - 1);
-    const uint8_t* data = static_cast<const uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(st.vb + kResData))));
+    const uint8_t* data = static_cast<const uint8_t*>(HostPtr(StreamData(st)));
     int slot = int(out.buffer_count);
-    if (dense && host_stride == stride) {
+    if (dense) {
         out.buffers[out.buffer_count++] = {data + size_t(d.first_vertex) * stride, d.span * stride, stride};
     } else {
         auto& g = out.gathered[out.buffer_count];
-        GatherVertices(s, d, data, stride, host_stride, dense, g);
-        out.buffers[out.buffer_count++] = {g.data(), uint32_t(g.size()), host_stride};
+        GatherVertices(s, d, data, stride, g);
+        out.buffers[out.buffer_count++] = {g.data(), d.count * stride, stride};
     }
     return slot;
 }
@@ -408,7 +411,7 @@ bool AssembleConverted(const State& s, const Inputs& inputs, const DrawRange& d,
     for (int k = 0; k < nregs; k++) {
         const auto& in = inputs.layout.inputs[size_t(inputs.regs[k])];
         const auto& st = s.streams[size_t(in.stream)];
-        uint32_t data = mem::VirtualFromPhysical(R32(st.vb + kResData));
+        uint32_t data = StreamData(st);
         uint32_t stride = StrideOf(s, inputs.layout, in);
         const uint8_t* src = static_cast<const uint8_t*>(HostPtr(data + in.offset));
         for (uint32_t v = 0; v < n; v++) {
@@ -483,9 +486,14 @@ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, con
     int nregs = CollectRegs(s, *layout, regs, out);
     if (!nregs) return false;
     Inputs inputs = {*layout, regs, nregs};
+    if (!RangeMapped(s, inputs, d)) return false;
+
+    const auto& position = layout->inputs[size_t(regs[0])];
+    uint32_t mesh[4] = {StreamData(s.streams[size_t(position.stream)]), d.first_vertex, d.span, count};
+    out.mesh = Hash(mesh, sizeof(mesh));
 
     // the guest's own vertices when the input assembler can read every element of them
-    bool raw = kRawVertices && RawReadable(s, inputs);
+    bool raw = RawReadable(s, inputs);
     if (raw) return AssembleRaw(s, inputs, d, out);
     return AssembleConverted(s, inputs, d, out);
 }

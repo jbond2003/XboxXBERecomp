@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <mutex>
@@ -236,6 +237,13 @@ void Texel(uint32_t fmt, const uint8_t* p, uint8_t* o) {
     }
 }
 
+void FlipSigns(uint32_t sign, std::vector<uint8_t>& bgra) {
+    if (!sign) return;
+    const uint8_t flip[4] = {uint8_t(sign & 8 ? 0x80 : 0), uint8_t(sign & 4 ? 0x80 : 0), uint8_t(sign & 2 ? 0x80 : 0),
+                             uint8_t(sign & 1 ? 0x80 : 0)};
+    for (size_t i = 0; i < bgra.size(); i++) bgra[i] ^= flip[i & 3];
+}
+
 float DepthTexel(uint32_t fmt, const uint8_t* p) {
     uint32_t v;
     uint16_t s;
@@ -257,7 +265,7 @@ float DepthTexel(uint32_t fmt, const uint8_t* p) {
 
 std::mutex g_dirty_lock;
 std::unordered_map<uint32_t, uint64_t> g_dirty;
-uint64_t g_epoch = 1;
+std::atomic<uint64_t> g_epoch{1};
 
 }  // namespace
 
@@ -300,6 +308,13 @@ bool Describe(uint32_t header, TextureDesc& d) {
         d.linear = !Format(d.format).swizzled && !Format(d.format).compressed;
         d.pitch = d.width * Format(d.format).bits / 8;
     }
+    return true;
+}
+
+bool DescribeStage(const State& s, int stage, TextureDesc& d) {
+    uint32_t header = s.textures[size_t(stage)];
+    if (!header || !Describe(header, d)) return false;
+    if (Format(d.format).host == Host::BGRA8) d.sign = s.tss[size_t(stage)][kTssColorSign] >> 28;
     return true;
 }
 
@@ -377,6 +392,7 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
     if (d.linear) {
         for (uint32_t y = 0; y < h; y++)
             for (uint32_t x = 0; x < w; x++) Texel(d.format, src + y * d.pitch + x * bpp, &out[(y * w + x) * 4]);
+        FlipSigns(d.sign, out);
         return;
     }
     uint32_t mx, my, mz;
@@ -397,6 +413,7 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
                     Texel(d.format, p, o);
                 }
             }
+    FlipSigns(d.sign, out);
 }
 
 uint32_t LinearColorFormat(uint32_t f) {
@@ -437,6 +454,8 @@ void MarkDirty(uint32_t res) {
     std::lock_guard<std::mutex> lock(g_dirty_lock);
     g_dirty[data] = ++g_epoch;
 }
+
+uint64_t DirtyMarks() { return g_epoch.load(); }
 
 uint64_t DirtyEpoch(uint32_t data) {
     std::lock_guard<std::mutex> lock(g_dirty_lock);

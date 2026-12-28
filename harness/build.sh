@@ -6,7 +6,8 @@
 #   -G folder for the generated objects (default <out>/gen), shared between builds of the same generated code
 # env: CXX (clang++), JOBS (nproc)
 # Leaves out the window, SDL input, XAudio2 and the renderers of the runtime and the sources of the repo's other images
-# (src/<name> for each other folder beside the generated one); the harness supplies their stand ins.
+# (src/<name> for each other folder beside the generated one); the harness supplies their stand ins. Sources in
+# subfolders of src/<folder> are built too.
 set -e
 EXCL=(); EXTRA=()
 while getopts r:g:o:n:x:e:G: opt; do
@@ -21,8 +22,10 @@ REPO=$(realpath "$REPO"); GEN=$(realpath "$GEN"); mkdir -p "$OUT"; OUT=$(realpat
 EXE=${EXE:-$(basename "$GEN")}; GEN_OBJ=${GEN_OBJ:-$OUT/gen}; mkdir -p "$GEN_OBJ" "$OUT/host"
 H=$(dirname "$(realpath "$0")"); RT=$REPO/sdk/runtime
 CXX=${CXX:-clang++}; JOBS=${JOBS:-$(nproc)}
-BASE="-std=c++20 -march=x86-64-v2 -fno-strict-aliasing"
-HOST="$BASE -O1 -g -I$REPO/src -I$RT -I$GEN -I$H -I$H/compat -DXBE_RAW_VERTICES=0 -DXBE_RENDER_THREAD=0"
+# -fixup-byte-word-insts=false: clang 18 turns a byte load merged into a register ("mov al, [eax]" as recompiled:
+# (eax & 0xFFFFFF00) | byte) into a zero-extending load on some paths, losing the upper 24 bits
+BASE="-std=c++20 -march=x86-64-v2 -fno-strict-aliasing -mllvm -fixup-byte-word-insts=false"
+HOST="$BASE -O1 -g -I$REPO/src -I$RT -I$GEN -I$H -I$H/compat -include $H/compat/wide.h"
 
 # generated code, an object rebuilt only when its partition is newer
 export CXX BASE RT GEN GEN_OBJ
@@ -31,8 +34,8 @@ ls "$GEN"/x86_recomp.*.cpp "$GEN"/x86_func_mapping.cpp | xargs -P "$JOBS" -I{} s
     $CXX $BASE -O1 -g0 -w -I"$RT" -I"$GEN" -c {} -o "$o.tmp" && mv "$o.tmp" "$o"'
 
 others=$(ls "$GEN/.." | grep -vx "$(basename "$GEN")" | paste -sd'|' -)
-SRC=$(ls "$RT"/*/*.cpp | grep -Ev "/runtime/app/|/core/input.cpp|/audio/xaudio2.cpp|/gpu/(d3d11|d3d12|vulkan|vulkan_api|spirv|backend_common).cpp")
-SRC="$SRC $(ls "$REPO"/src/*/*.cpp | grep -Ev "/src/(${others:-^$})/" || true)"
+SRC=$(ls "$RT"/*/*.cpp | grep -Ev "/runtime/app/|/core/input.cpp|/audio/xaudio2.cpp|/gpu/(d3d11|d3d12|vulkan|vulkan_api|spirv|backend_common|render_thread|shader_builds|capture).cpp")
+SRC="$SRC $(find "$REPO"/src -mindepth 2 -name '*.cpp' | sort | grep -Ev "/src/(${others:-^$})/" || true)"
 SRC="$SRC $(ls "$H"/*.cpp) ${EXTRA[*]}"
 for x in "${EXCL[@]}"; do SRC=$(echo $SRC | tr ' ' '\n' | grep -Ev -- "$x"); done
 
@@ -49,5 +52,8 @@ for f in $SRC; do
     [ "$(jobs -r | wc -l)" -ge "$JOBS" ] && wait -n
 done
 wait
-$CXX -o "$OUT/$EXE" "${objs[@]}" "$GEN_OBJ"/*.o -lpthread
+# an extra source may ask for linker flags in a comment line: // link: <flags>
+LINK=""
+[ ${#EXTRA[@]} -gt 0 ] && LINK=$(sed -n 's|^// link: ||p' "${EXTRA[@]}" | sort -u | tr '\n' ' ')
+$CXX $LINK -o "$OUT/$EXE" "${objs[@]}" "$GEN_OBJ"/*.o -lpthread
 echo "built $OUT/$EXE"

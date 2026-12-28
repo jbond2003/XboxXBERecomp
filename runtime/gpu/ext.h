@@ -28,8 +28,9 @@ struct Target : TargetBase {
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     Microsoft::WRL::ComPtr<ID3D12Resource> fb;  // copy read by draws that sample the target they render to
     D3D12_RESOURCE_STATES fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
-    bool boosted = false;    // made larger than the render scale makes it (g_boost)
-    bool sun = false;        // the depth kept beside the shadow picture (d3d::SunShadows)
+    uint64_t written = 0;  // the renderer's write count when last drawn or cleared
+    uint32_t samples = 1;  // above 1 on the screen sized targets under MSAA
+    float wscale = 0;      // a depth target's zparams.x from the last w buffer draw that wrote it, 0 when none has
 };
 
 // what the renderer lends an extension, on the render thread

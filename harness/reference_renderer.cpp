@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,8 @@
 #include <map>
 #include <memory>
 #include <vector>
+
+#include <dxgiformat.h>
 
 #include "core/log.h"
 #include "gpu/shaders.h"
@@ -1003,6 +1006,81 @@ struct Screen {
     Vec attr[kAttrs];
 };
 
+// vertices the input assembler would read raw, as the converted path hands them over: float4 per register, and a
+// triangle list
+void Flatten(Assembled& as) {
+    uint32_t regs = uint32_t(std::popcount(as.regs));
+    as.vertices.resize(size_t(as.vertex_count) * regs * 4);
+    uint32_t slot = 0;
+    for (int r = 0; r < 16; r++) {
+        if (!((as.regs >> r) & 1)) continue;
+        const VertexElement& e = as.elements[size_t(r)];
+        const VertexBuffer& b = as.buffers[e.buffer];
+        uint32_t decode = uint32_t(as.decode >> (r * 4)) & 15;
+        for (uint32_t v = 0; v < as.vertex_count; v++) {
+            const uint8_t* p = b.src + size_t(v) * b.stride + e.offset;
+            float* o = &as.vertices[(size_t(v) * regs + slot) * 4];
+            o[0] = o[1] = o[2] = 0;
+            o[3] = 1;
+            auto bytes = [&](int n) {
+                for (int i = 0; i < n; i++) o[i] = p[i] / 255.0f;
+            };
+            auto shorts = [&](int n, bool norm) {
+                for (int i = 0; i < n; i++) {
+                    int16_t x;
+                    std::memcpy(&x, p + i * 2, 2);
+                    o[i] = norm ? std::max(x / 32767.0f, -1.0f) : float(x);
+                }
+            };
+            switch (e.format) {
+                case DXGI_FORMAT_R32_FLOAT: std::memcpy(o, p, 4); break;
+                case DXGI_FORMAT_R32G32_FLOAT: std::memcpy(o, p, 8); break;
+                case DXGI_FORMAT_R32G32B32_FLOAT: std::memcpy(o, p, 12); break;
+                case DXGI_FORMAT_R32G32B32A32_FLOAT: std::memcpy(o, p, 16); break;
+                case DXGI_FORMAT_B8G8R8A8_UNORM:
+                    bytes(4);
+                    std::swap(o[0], o[2]);
+                    break;
+                case DXGI_FORMAT_R8_UNORM: bytes(1); break;
+                case DXGI_FORMAT_R8G8_UNORM: bytes(2); break;
+                case DXGI_FORMAT_R8G8B8A8_UNORM: bytes(decode == kDecodeW1 ? 3 : 4); break;
+                case DXGI_FORMAT_R16_SNORM: shorts(1, true); break;
+                case DXGI_FORMAT_R16G16_SNORM: shorts(2, true); break;
+                case DXGI_FORMAT_R16G16B16A16_SNORM: shorts(decode == kDecodeW1 ? 3 : 4, true); break;
+                case DXGI_FORMAT_R16_SINT: shorts(1, false); break;
+                case DXGI_FORMAT_R16G16_SINT: shorts(2, false); break;
+                case DXGI_FORMAT_R16G16B16A16_SINT: shorts(decode == kDecodeIntW1 ? 3 : 4, false); break;
+                case DXGI_FORMAT_R32_UINT: {  // NORMPACKED3
+                    uint32_t x;
+                    std::memcpy(&x, p, 4);
+                    o[0] = std::max((int32_t(x << 21) >> 21) / 1023.0f, -1.0f);
+                    o[1] = std::max((int32_t(x << 10) >> 21) / 1023.0f, -1.0f);
+                    o[2] = std::max((int32_t(x) >> 22) / 511.0f, -1.0f);
+                    break;
+                }
+                default: break;
+            }
+            if (decode == kDecodeFloat2H) {
+                o[3] = o[2];
+                o[2] = 0;
+            }
+        }
+        slot++;
+    }
+    if (!as.indices.empty()) return;
+    uint32_t n = as.index_count ? as.index_count : as.draw_count;
+    auto at = [&](uint32_t i) {
+        if (!as.index_count) return i;
+        uint16_t x;
+        std::memcpy(&x, static_cast<const uint8_t*>(as.index_src) + i * 2, 2);
+        return uint32_t(int32_t(x) + as.base_vertex);
+    };
+    for (uint32_t i = 0; i + 2 < n; i += as.strip ? 1 : 3) {
+        bool turned = as.strip && (i & 1);
+        as.indices.insert(as.indices.end(), {at(turned ? i + 1 : i), at(turned ? i : i + 1), at(i + 2)});
+    }
+}
+
 }  // namespace
 
 void BeginFrame() {
@@ -1080,6 +1158,7 @@ void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const u
     uint32_t draw = g_draws++;
     Assembled as;
     if (!Assemble(s, prim, start, count, indices, as) || as.topology != Topology::Triangles) return;
+    if (as.vertices.empty()) Flatten(as);
     Plane rt = OpenPlane(s.rt);
     Plane zs = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? OpenPlane(s.zs) : Plane{};
     if (!rt.ok && !zs.ok) return;

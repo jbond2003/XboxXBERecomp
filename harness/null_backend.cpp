@@ -10,6 +10,7 @@
 #include "app/app.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/capture.h"
 #include "gpu/texture.h"
 #include "harness.h"
 #include "kernel/kernel.h"
@@ -137,5 +138,13 @@ std::unique_ptr<Backend> CreateBackend() { return std::make_unique<NullBackend>(
 // one renderer here, whatever the setting names
 app::Renderer Renderer(app::Renderer setting) { return setting; }
 std::unique_ptr<Backend> CreateRenderer(app::Renderer) { return CreateBackend(); }
+// drawn on the title's own thread: the reference renderer reads the title's memory as it is at the call
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) { return inner; }
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, app::Renderer) { return inner; }
+
+// F3 saves nothing here
+std::filesystem::path CaptureFolder(const std::string&) { return {}; }
+void CallLog::Close() {}
+void CallLog::Add(const char*, ...) {}
 
 }  // namespace gpu

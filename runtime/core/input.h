@@ -12,9 +12,13 @@ struct Pad {
 };
 
 void Init();  // window thread, before boot; the game code window starts it earlier
-uint16_t HeldOnAnyController();  // face buttons as XINPUT_GAMEPAD_A/B/X/Y masks, GameInfo::pad left out
-// the controller on that port, then GameInfo::pad
+bool AnyController();  // one is connected
+bool PadConnected(int slot);  // controller slot 0-3
+// as XINPUT_GAMEPAD masks, the left stick's up and down as the dpad's; triggers and GameInfo::pad left out
+uint16_t HeldOnAnyController();
+// the controller the settings put on that port, then GameInfo::pad
 Pad Poll(int port);
+uint16_t PolledButtons();  // for GameInfo::pad: Pad::buttons as the controller had them, before the game's keys
 void Rumble(int port, uint16_t left, uint16_t right);
 // the controller last pressed or moved (before any, the first plugged in) is a PlayStation pad (PS3, PS4, PS5), for a
 // game's button prompts

@@ -39,8 +39,23 @@ uint32_t g_saved_data = 0;
 bool g_mark = false, g_kept_marked = false;
 std::string g_picture, g_kept_picture;  // the last picture the title showed, raw path string with its terminator
 constexpr uint32_t kPersistMagic = 0x50535044;  // "DPSP"
+constexpr uint32_t kMaxHostSide = 16384;
+HostPicture g_host, g_kept_host;
+std::vector<uint8_t> g_kept_pixels;  // the kept display as the guest has it
+uint32_t g_kept_size = 0;            // its surface's Size: width, height, pitch
 
 std::string PersistFile() { return g_launch_file.substr(0, g_launch_file.find_last_of("/\\") + 1) + "display.bin"; }
+
+void LoadHostDisplay(std::ifstream& f, const uint8_t* guest, uint32_t bytes, uint32_t size) {
+    uint32_t side[2] = {};
+    if (!f.read(reinterpret_cast<char*>(side), sizeof side)) return;
+    if (!side[0] || !side[1] || side[0] > kMaxHostSide || side[1] > kMaxHostSide) return;
+    HostPicture p{side[0], side[1], std::vector<uint8_t>(size_t(side[0]) * side[1] * 4)};
+    if (!f.read(reinterpret_cast<char*>(p.px.data()), std::streamsize(p.px.size()))) return;
+    g_kept_host = std::move(p);
+    g_kept_pixels.assign(guest, guest + bytes);
+    g_kept_size = size;
+}
 
 // surface header (Common, Data, Lock, Format, Size) then the pixels at +0x40, as the XDK lays out its persisted copy
 void LoadPersistedDisplay() {
@@ -53,6 +68,7 @@ void LoadPersistedDisplay() {
     if (!block || !f.read(static_cast<char*>(HostPtr(block + 0x40)), head[4])) return;
     g_kept_picture.resize(head[6]);
     if (!f.read(g_kept_picture.data(), head[6])) g_kept_picture.clear();
+    LoadHostDisplay(f, static_cast<const uint8_t*>(HostPtr(block + 0x40)), head[4], head[3]);
     W32(block, (head[1] & 0xFFFF0000) | 1);
     W32(block + 4, mem::PhysicalFromVirtual(block + 0x40));
     W32(block + 8, 0);
@@ -70,8 +86,31 @@ void SavePersistedDisplay(uint32_t common, uint32_t format, uint32_t size, const
         std::fwrite(head, sizeof head, 1, f);
         std::fwrite(pixels, 1, bytes, f);
         std::fwrite(g_picture.data(), 1, g_picture.size(), f);
+        uint32_t side[2] = {g_host.w, g_host.h};
+        std::fwrite(side, sizeof side, 1, f);
+        std::fwrite(g_host.px.data(), 1, g_host.px.size(), f);
         std::fclose(f);
     }
+}
+
+void SetHostDisplay(HostPicture picture) { g_host = std::move(picture); }
+
+const HostPicture* KeptHostDisplay(const void* pixels, uint32_t pitch, uint32_t w, uint32_t h) {
+    uint32_t kept_w = (g_kept_size & 0xFFF) + 1;
+    uint32_t kept_h = (g_kept_size >> 12 & 0xFFF) + 1;
+    uint32_t kept_pitch = ((g_kept_size >> 24) + 1) * 64;
+    if (g_kept_host.px.empty() || w != kept_w || h != kept_h || w * 4 > kept_pitch) return nullptr;
+    if (size_t(kept_pitch) * h > g_kept_pixels.size()) return nullptr;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t* a = static_cast<const uint8_t*>(pixels) + size_t(y) * pitch;
+        const uint8_t* b = &g_kept_pixels[size_t(y) * kept_pitch];
+        for (uint32_t x = 0; x < w; x++) {
+            if (!std::memcmp(a + x * 4, b + x * 4, 3)) continue;
+            g_kept_host = {};  // the title shows pixels of its own by now
+            return nullptr;
+        }
+    }
+    return &g_kept_host;
 }
 
 void MarkPersistedDisplay() { g_mark = true; }
@@ -133,6 +172,8 @@ bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::stri
     LOGI("boot: kernel imports resolved, %u missing", missing);
 
     MountDefaults(game_dir, data_dir);
+    if (app::kGame.font) app::LoadUiFont(app::kGame.font());
+    if (app::kGame.picture_font) app::LoadUiFont(app::kGame.picture_font());
 
     // a quick reboot into this title left its launch data page behind
     g_launch_file = data_dir + "/launch.bin";
@@ -173,6 +214,32 @@ std::wstring HandoverEvent(unsigned long process) {
     return L"Local\\" + std::wstring(app::kGame.name) + L"Handover-" + std::to_wstring(process);
 }
 
+#ifdef _WIN32
+namespace {
+
+constexpr wchar_t kWindowArgument[] = L" --window ";
+
+// the arguments without one an earlier launch gave, " --name value"
+std::wstring WithoutArgument(std::wstring args, const wchar_t* name) {
+    size_t at = args.find(name);
+    if (at == std::wstring::npos) return args;
+    size_t end = args.find(L' ', at + std::wcslen(name));
+    return args.erase(at, end == std::wstring::npos ? std::wstring::npos : end - at);
+}
+
+// the window's place, so the next instance opens on the same monitor (app/main.cpp)
+std::wstring WindowArgument() {
+    HWND hwnd = static_cast<HWND>(app::Window());
+    RECT r;
+    if (!hwnd || IsIconic(hwnd) || !GetWindowRect(hwnd, &r)) return L"";
+    std::wstring rect = std::to_wstring(r.left) + L"," + std::to_wstring(r.top) + L"," + std::to_wstring(r.right) +
+                        L"," + std::to_wstring(r.bottom);
+    return kWindowArgument + rect;
+}
+
+}  // namespace
+#endif  // _WIN32: only Relaunch's Windows path uses them
+
 void Relaunch(const char* exe) {
     logx::Flush();
 #ifdef _WIN32
@@ -183,7 +250,8 @@ void Relaunch(const char* exe) {
     // the command line keeps its arguments (--instance) behind the new executable
     std::wstring line = GetCommandLineW();
     size_t args = line[0] == L'"' ? line.find(L'"', 1) + 1 : line.find(L' ');
-    line = L"\"" + path + L"\"" + (args == std::wstring::npos ? L"" : line.substr(args));
+    std::wstring rest = args == std::wstring::npos ? L"" : WithoutArgument(line.substr(args), kWindowArgument);
+    line = L"\"" + path + L"\"" + rest + WindowArgument();
     if (line.find(L"--relaunched") == std::wstring::npos) line += L" --relaunched";  // no boot splash again
     // this process lives on through the handover: the new one binds the same ports
     xnet::CloseSockets();
